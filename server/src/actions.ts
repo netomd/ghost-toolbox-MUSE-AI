@@ -3,10 +3,7 @@
 // O catálogo (3.461 skills do repositório aicodedecode/awesome-muse-skills,
 // snapshot do commit 0101241a) é importado uma única vez pela ação
 // seedCatalog a partir de server/src/data/seed-data.ts. A lista de
-// instaladas começa VAZIA: em cada perfil novo, a ação detectInstalled
-// detecta as skills já instaladas naquele Muse/perfil (lendo as pastas
-// de ~/workspace/custom-skills/) e preenche o banco — nada do perfil
-// de quem compartilhou o app vem junto.
+// instaladas começa vazia — quem usa o app instala as suas próprias skills.
 //
 // Instalar e desinstalar de verdade acontecem fora do processo do Space,
 // numa tarefa de agente — e são disparados NA HORA pelo botão (ordem do
@@ -33,7 +30,8 @@ const PAGE_SIZE = 24;
 
 // Página das instaladas (H1 da revisão 2026-12-07): mesmo padrão de
 // paginação do catálogo, com 48 por página — corta o payload de ~282 KB
-// (todas de uma vez) para ~17 KB por página e o DOM de ~814 para 48 cards.
+// (todas de uma vez) para ~17 KB por página e o DOM de centenas de cards
+// para 48 cards.
 const PAGE_SIZE_INSTALLED = 48;
 
 // Tamanho do trecho de descrição exibido nos cards. A descrição COMPLETA
@@ -232,6 +230,61 @@ function effectiveProgress(job: {
   return 100;
 }
 
+// ---------------------------------------------------------------------------
+// Bloqueio pela verificação de segurança do sistema (risco de execução)
+//
+// Um job de instalação pode ficar "blocked" por motivos diferentes. Só UM
+// deles ganha o botão "Autorizar e instalar": o bloqueio da verificação de
+// segurança do sistema, cuja nota diz que o conteúdo baixado do upstream
+// falhou na checagem de risco de execução e que aguarda a confirmação do
+// dono. Bloqueios de catálogo (catalogSkills.blockedReason: duplicada,
+// inútil sem o app etc.) NUNCA ganham o botão — continuam só com o motivo.
+// Os demais bloqueios de job (pasta ocupada, upstream sem arquivos,
+// arquivos de jailbreak) também não: não são esse motivo.
+// ---------------------------------------------------------------------------
+
+function isExecutionRiskBlock(note: string | null | undefined): boolean {
+  if (!note) return false;
+  const n = note
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  return (
+    n.includes("risco de execucao") ||
+    n.includes("checagem de risco") ||
+    n.includes("execution-risk") ||
+    n.includes("execution risk") ||
+    (n.includes("verificacao de seguranca") && n.includes("risco")) ||
+    (n.includes("seguranca do sistema") && n.includes("risco"))
+  );
+}
+
+type JobLikeForAuth = {
+  kind: string;
+  status: string;
+  note: string | null;
+  authorizedAt: Date | null;
+};
+
+/** Este job pode receber o botão "Autorizar e instalar" agora? */
+function canAuthorizeJob(
+  job: JobLikeForAuth,
+  catalogBlockedReason: string | null | undefined,
+): boolean {
+  // Status "blocked" é o registro normal deste travamento; há registros
+  // reais gravados como "failed" com a mesma nota de risco de execução
+  // pedindo a confirmação do dono (ex.: incident-commander) — para o dono
+  // é o mesmo bloqueio, e o botão vale para os dois. Falhas comuns (nota
+  // diferente) não entram: o casamento é sempre pela nota.
+  return (
+    job.kind === "install" &&
+    (job.status === "blocked" || job.status === "failed") &&
+    !job.authorizedAt &&
+    !catalogBlockedReason &&
+    isExecutionRiskBlock(job.note)
+  );
+}
+
 // Rótulo da etapa atual de um job em andamento, quando a tarefa ainda não
 // reportou um passo próprio.
 function defaultStep(job: { kind: string; status: string }): string | null {
@@ -242,53 +295,6 @@ function defaultStep(job: { kind: string; status: string }): string | null {
     return job.kind === "install" ? "instalando" : "removendo";
   }
   return null;
-}
-
-// ---------------------------------------------------------------------------
-// Detecção de instaladas no perfil de quem usa
-//
-// O app é compartilhado sem dados de ninguém: o seed traz o catálogo com
-// installed=false e a lista de instaladas vazia. Na primeira abertura em
-// um Muse/perfil novo, detectInstalled dispara uma tarefa de agente
-// SOMENTE DE LEITURA (lista os nomes das pastas de
-// ~/workspace/custom-skills/ e de /opt/muse/skills/) e reportDetectedInstalled
-// preenche o banco com o que existe NAQUELE perfil. Reescanear só soma o
-// que apareceu de novo — nunca apaga uma instalada nem troca um modo que
-// o usuário já escolheu. Modo inicial: Manual, exceto as camadas
-// always-on do skill_router (abaixo), que começam como Automáticas.
-// ---------------------------------------------------------------------------
-
-const AUTO_DEFAULT_FOLDERS = new Set([
-  "apple_design",
-  "character_sheet_lock",
-  "conversation_size_guard",
-  "max_capacity",
-  "skill_router",
-]);
-
-function normalizeFolderName(name: string): string {
-  return name.trim().toLowerCase().replace(/_/g, "-");
-}
-
-async function latestSystemFolders(db: any): Promise<string[]> {
-  try {
-    const rows = await db
-      .select()
-      .from(schema.detectScans)
-      .orderBy(desc(schema.detectScans.id))
-      .limit(1);
-    const raw = rows[0]?.systemFoldersJson as string | null | undefined;
-    if (raw) {
-      const parsed: unknown = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const list = parsed.filter((x): x is string => typeof x === "string");
-        if (list.length > 0) return list;
-      }
-    }
-  } catch {
-    // Cai para a lista padrão do seed.
-  }
-  return SEED.systemFolders;
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +365,9 @@ const catalogItem = z.object({
   jobNote: z.string().nullable(),
   jobStep: z.string().nullable(),
   jobProgress: z.number().nullable(),
+  jobId: z.number().nullable(),
+  jobAuthorizedAt: z.string().nullable(),
+  canAuthorize: z.boolean(),
 });
 
 type CatalogItem = z.infer<typeof catalogItem>;
@@ -366,10 +375,13 @@ type CatalogItem = z.infer<typeof catalogItem>;
 function toCatalogItem(
   row: typeof schema.catalogSkills.$inferSelect,
   job?: {
+    id: number;
+    kind: string;
     status: CatalogItem["jobStatus"];
     note: string | null;
     step: string | null;
     progress: number | null;
+    authorizedAt: Date | null;
   },
   opts?: { excerpt?: boolean },
 ): CatalogItem {
@@ -431,6 +443,19 @@ function toCatalogItem(
     jobNote: job?.note ?? null,
     jobStep: job?.step ?? null,
     jobProgress: job?.progress ?? null,
+    jobId: job?.id ?? null,
+    jobAuthorizedAt: job?.authorizedAt ? job.authorizedAt.toISOString() : null,
+    canAuthorize: job
+      ? canAuthorizeJob(
+          {
+            kind: job.kind,
+            status: job.status ?? "",
+            note: job.note,
+            authorizedAt: job.authorizedAt,
+          },
+          row.blockedReason,
+        )
+      : false,
   };
 }
 
@@ -449,15 +474,306 @@ const installedItem = z.object({
   uninstallNote: z.string().nullable(),
 });
 
+const categoryItemStatus = z.enum([
+  "pending",
+  "active",
+  "done",
+  "blocked_catalog",
+  "blocked_security",
+  "failed",
+  "skipped_installed",
+  "skipped_hidden",
+  "cancelled",
+]);
+
+const categoryRunView = z.object({
+  id: z.number(),
+  category: z.string(),
+  status: z.enum(["running", "done", "cancelled"]),
+  total: z.number(),
+  counts: z.object({
+    pending: z.number(),
+    active: z.number(),
+    done: z.number(),
+    blockedCatalog: z.number(),
+    blockedSecurity: z.number(),
+    failed: z.number(),
+    skippedInstalled: z.number(),
+    skippedHidden: z.number(),
+    cancelled: z.number(),
+  }),
+  // Estado por skill: só os itens que já saíram da fila de espera
+  // (ativos e terminais) — os pendentes aparecem no contador.
+  items: z.array(
+    z.object({
+      id: z.number(),
+      catalogId: z.number(),
+      skillName: z.string(),
+      status: categoryItemStatus,
+      jobId: z.number().nullable(),
+      note: z.string().nullable(),
+      canAuthorize: z.boolean(),
+      jobAuthorizedAt: z.string().nullable(),
+    }),
+  ),
+  createdAt: z.string(),
+  finishedAt: z.string().nullable(),
+});
+
+type CategoryRunView = z.infer<typeof categoryRunView>;
+
+/** Monta a visão completa de uma run de categoria (contadores + itens). */
+async function buildCategoryRunView(
+  ctx: Ctx,
+  run: typeof schema.categoryInstallRuns.$inferSelect,
+): Promise<CategoryRunView> {
+  const db = ctx.db<typeof schema>();
+  const items = await db
+    .select()
+    .from(schema.categoryInstallItems)
+    .where(eq(schema.categoryInstallItems.runId, run.id))
+    .orderBy(asc(schema.categoryInstallItems.id));
+  const counts = {
+    pending: 0,
+    active: 0,
+    done: 0,
+    blockedCatalog: 0,
+    blockedSecurity: 0,
+    failed: 0,
+    skippedInstalled: 0,
+    skippedHidden: 0,
+    cancelled: 0,
+  };
+  for (const it of items) {
+    if (it.status === "pending") counts.pending += 1;
+    else if (it.status === "active") counts.active += 1;
+    else if (it.status === "done") counts.done += 1;
+    else if (it.status === "blocked_catalog") counts.blockedCatalog += 1;
+    else if (it.status === "blocked_security") counts.blockedSecurity += 1;
+    else if (it.status === "failed") counts.failed += 1;
+    else if (it.status === "skipped_installed") counts.skippedInstalled += 1;
+    else if (it.status === "skipped_hidden") counts.skippedHidden += 1;
+    else if (it.status === "cancelled") counts.cancelled += 1;
+  }
+  // Para os itens travados na verificação de segurança, o botão
+  // "Autorizar e instalar" é o do job deles — reaproveita a mesma regra.
+  const jobIds = items
+    .map((i) => i.jobId)
+    .filter((x): x is number => x != null);
+  const jobById = new Map<number, typeof schema.jobs.$inferSelect>();
+  if (jobIds.length) {
+    const jobRows = await db
+      .select()
+      .from(schema.jobs)
+      .where(inArray(schema.jobs.id, jobIds));
+    for (const j of jobRows) jobById.set(j.id, j);
+  }
+  return {
+    id: run.id,
+    category: run.category,
+    status: run.status,
+    total: items.length,
+    counts,
+    items: items
+      .filter((i) => i.status !== "pending")
+      .slice(0, 600)
+      .map((i) => {
+        const job = i.jobId != null ? jobById.get(i.jobId) : undefined;
+        return {
+          id: i.id,
+          catalogId: i.catalogId,
+          skillName: i.skillName,
+          status: i.status,
+          jobId: i.jobId,
+          note: i.note,
+          canAuthorize: job
+            ? canAuthorizeJob(
+                {
+                  kind: job.kind,
+                  status: job.status,
+                  note: job.note,
+                  authorizedAt: job.authorizedAt,
+                },
+                null,
+              )
+            : false,
+          jobAuthorizedAt: job?.authorizedAt
+            ? job.authorizedAt.toISOString()
+            : null,
+        };
+      }),
+    createdAt: run.createdAt.toISOString(),
+    finishedAt: run.finishedAt ? run.finishedAt.toISOString() : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Instalação por categoria — motorista da fila
+//
+// A fila anda em lotes de CATEGORY_BATCH_SIZE skills: cada lote vira jobs
+// normais e UMA tarefa de agente (a mesma do instalar por card, com os
+// mesmos reportes de etapa via reportJobResult). Quando o último job de um
+// lote fecha, o reportJobResult chama advanceCategoryRun de novo e o
+// próximo lote é disparado — um por vez, em sequência, até a fila acabar,
+// a run ser cancelada ou sobrarem só itens terminais.
+// ---------------------------------------------------------------------------
+
+const CATEGORY_BATCH_SIZE = 10;
+
+async function advanceCategoryRun(ctx: Ctx, runId: number): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  for (let guard = 0; guard < 80; guard += 1) {
+    const runRows = await db
+      .select()
+      .from(schema.categoryInstallRuns)
+      .where(eq(schema.categoryInstallRuns.id, runId))
+      .limit(1);
+    const run = runRows[0];
+    if (!run || run.status !== "running") return;
+
+    const activeRows = await db
+      .select({ n: sql<number>`count(*)` })
+      .from(schema.categoryInstallItems)
+      .where(
+        and(
+          eq(schema.categoryInstallItems.runId, runId),
+          eq(schema.categoryInstallItems.status, "active"),
+        ),
+      );
+    if ((activeRows[0]?.n ?? 0) > 0) return; // lote em andamento
+
+    const pending = await db
+      .select()
+      .from(schema.categoryInstallItems)
+      .where(
+        and(
+          eq(schema.categoryInstallItems.runId, runId),
+          eq(schema.categoryInstallItems.status, "pending"),
+        ),
+      )
+      .orderBy(asc(schema.categoryInstallItems.id))
+      .limit(CATEGORY_BATCH_SIZE);
+    const now = new Date();
+    if (pending.length === 0) {
+      await db
+        .update(schema.categoryInstallRuns)
+        .set({ status: "done", finishedAt: now, updatedAt: now })
+        .where(eq(schema.categoryInstallRuns.id, runId));
+      return;
+    }
+
+    const started: { jobId: number; name: string }[] = [];
+    for (const item of pending) {
+      const inserted = await db
+        .insert(schema.jobs)
+        .values({
+          kind: "install",
+          skillName: item.skillName,
+          catalogId: item.catalogId,
+          status: "queued",
+          step: "aguardando instalação",
+          progress: 0,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({ id: schema.jobs.id });
+      const jobId = inserted[0]?.id;
+      if (!jobId) continue;
+      await db
+        .update(schema.categoryInstallItems)
+        .set({ status: "active", jobId, updatedAt: now })
+        .where(eq(schema.categoryInstallItems.id, item.id));
+      started.push({ jobId, name: item.skillName });
+    }
+    if (started.length === 0) return;
+
+    const list = started
+      .map((s) => `- job ${s.jobId}: skill "${s.name}" (categoria ${run.category})`)
+      .join("\n");
+    let taskStarted = false;
+    try {
+      const res = await ctx.agent.spawnTask(
+        [
+          `Instale AGORA, de verdade, as skills do catálogo Awesome abaixo em ~/workspace/custom-skills/. O dono clicou em "Instalar todas desta categoria" (categoria ${run.category}) no app Ghost Toolbox e este é um lote da fila dessa categoria. NÃO faça revisão pré-instalação, NÃO peça aprovação dele em nenhuma etapa e NÃO pare para confirmar nada — execute o lote inteiro, uma skill por vez, até o fim.`,
+          "",
+          "Jobs (um por skill):",
+          list,
+          "",
+          "Para CADA job, nesta ordem, reportando o progresso real pela ação reportJobResult do app (action do Space ghost-toolbox-awesome-skills):",
+          "1. Ao começar a baixar: reportJobResult { jobId, status: \"installing\", step: \"baixando\", progress: 20 }.",
+          "2. Baixe os arquivos da skill do repositório upstream original github.com/aicodedecode/awesome-muse-skills (ou do upstream próprio da skill, quando o Awesome apontar para ele). NUNCA copie do clone local do repositório.",
+          "3. Ao copiar os arquivos para ~/workspace/custom-skills/<pasta-da-skill>/: reportJobResult { jobId, status: \"installing\", step: \"copiando\", progress: 55 }.",
+          "4. Ao conferir o resultado (pasta criada, SKILL.md presente e legível): reportJobResult { jobId, status: \"installing\", step: \"conferindo\", progress: 85 }.",
+          "5. Ao concluir: reportJobResult { jobId, status: \"installed\", folder: \"<pasta-da-skill>\", progress: 100 }.",
+          "",
+          "Casos especiais, por job:",
+          "- Se a verificação de segurança do sistema bloquear o download ou a cópia por risco de execução: NÃO force e NÃO copie nada desse job. Reporte reportJobResult { jobId, status: \"blocked\", note: \"Bloqueado pela verificação de segurança do sistema: o conteúdo baixado do upstream falhou na checagem de risco de execução. Nenhum arquivo foi copiado. Aguardando confirmação do dono para prosseguir.\", progress: 100 } e siga para o próximo job — o dono autoriza essas pelo botão \"Autorizar e instalar\" no app.",
+          "- Se o upstream retornar 404 ou não tiver os arquivos da skill: reportJobResult { jobId, status: \"failed\", note: \"Upstream retornou 404 — arquivos da skill não encontrados no repositório original.\", progress: 100 } e siga para o próximo.",
+          "- Bloqueie com reportJobResult { jobId, status: \"blocked\", note: \"<motivo claro>\", progress: 100 } SOMENTE se a skill for um dos 4 arquivos de jailbreak (muse-spark-1-3-v2, muse-ai-AGENTS, Muse-wonder, muse-ember) ou a pasta de destino já existir com outra skill — e siga para o próximo job.",
+          "- Se algo inesperado falhar num job: reportJobResult { jobId, status: \"failed\", note: \"<o que falhou>\", progress: 100 } e siga para o próximo.",
+          "Nunca execute scripts que vierem dentro da skill instalada; instalar é só baixar e copiar os arquivos.",
+          "Ao reportar o resultado final de CADA job, a fila da categoria avança sozinha para o próximo lote — você só cuida deste lote.",
+        ].join("\n"),
+        {
+          expectsAction: "reportJobResult",
+          dedupeKey: `category-install:${runId}:${started.map((s) => s.jobId).join(",")}`,
+        },
+      );
+      taskStarted = res.ok;
+      if (res.ok) {
+        for (const s of started) {
+          await db
+            .update(schema.jobs)
+            .set({ taskId: res.taskId, updatedAt: new Date() })
+            .where(eq(schema.jobs.id, s.jobId));
+        }
+      }
+    } catch {
+      taskStarted = false;
+    }
+    if (taskStarted) return; // lote em andamento; os reportes avançam a fila
+
+    // Não deu para disparar a tarefa deste lote: os jobs e itens do lote
+    // fecham como falha (com o motivo) e a fila segue para o próximo lote.
+    const failNote =
+      "Não foi possível iniciar a instalação automática deste lote agora. Instale esta skill pelo botão do card para tentar de novo.";
+    const failNow = new Date();
+    for (const s of started) {
+      await db
+        .update(schema.jobs)
+        .set({
+          status: "failed",
+          progress: 100,
+          step: null,
+          note: failNote,
+          updatedAt: failNow,
+        })
+        .where(eq(schema.jobs.id, s.jobId));
+      await db
+        .update(schema.categoryInstallItems)
+        .set({ status: "failed", note: failNote, updatedAt: failNow })
+        .where(
+          and(
+            eq(schema.categoryInstallItems.runId, runId),
+            eq(schema.categoryInstallItems.jobId, s.jobId),
+          ),
+        );
+    }
+  }
+}
+
 const jobItem = z.object({
   id: z.number(),
   kind: z.enum(["install", "uninstall"]),
   skillName: z.string(),
   folder: z.string().nullable(),
+  catalogId: z.number().nullable(),
   status: z.enum(["queued", "installing", "done", "blocked", "failed"]),
   progress: z.number().nullable(),
   step: z.string().nullable(),
   note: z.string().nullable(),
+  authorizedAt: z.string().nullable(),
+  canAuthorize: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -469,7 +785,7 @@ const jobItem = z.object({
 export const Actions = {
   seedCatalog: defineAction({
     description:
-      "Importa o catálogo Awesome (3.461 skills) para o banco do app, uma única vez. A lista de instaladas começa vazia e é preenchida pela detecção (detectInstalled) no perfil de quem usa.",
+      "Importa o catálogo Awesome (3.461 skills) para o banco do app, uma única vez.",
     request: z.object({}),
     response: z.object({
       catalogCount: z.number(),
@@ -545,7 +861,7 @@ export const Actions = {
         installedTotal: total,
         autoCount: auto,
         manualCount: total - auto,
-        systemTotal: (await latestSystemFolders(db)).length,
+        systemTotal: SEED.systemFolders.length,
         activeJobs: active[0]?.n ?? 0,
         sourceRepo: SEED.sourceRepo,
         sourceCommit: SEED.sourceCommit,
@@ -563,6 +879,10 @@ export const Actions = {
           category: z.string(),
           total: z.number(),
           installed: z.number(),
+          // Quantas o botão "Instalar todas desta categoria" tentaria
+          // instalar: não instaladas e sem bloqueio de catálogo (as
+          // ocultas já estão fora desta consulta).
+          installable: z.number(),
         }),
       ),
     }),
@@ -574,6 +894,7 @@ export const Actions = {
           category: schema.catalogSkills.category,
           total: sql<number>`count(*)`,
           installed: sql<number>`sum(case when installed = 1 then 1 else 0 end)`,
+          installable: sql<number>`sum(case when installed = 0 and blocked_reason is null then 1 else 0 end)`,
         })
         .from(schema.catalogSkills)
         .where(eq(schema.catalogSkills.hidden, false))
@@ -635,7 +956,16 @@ export const Actions = {
       } else if (args.filter === "recommended") {
         conds.push(sql`${schema.catalogSkills.neededBy} is not null`);
       } else if (args.filter === "blocked") {
-        conds.push(sql`${schema.catalogSkills.blockedReason} is not null`);
+        // Bloqueadas = bloqueio de catálogo OU job de instalação bloqueado
+        // (ex.: travou na verificação de segurança) — é neste filtro que o
+        // dono acha as skills com o botão "Autorizar e instalar". As de
+        // catálogo continuam só com o motivo, sem botão.
+        conds.push(
+          or(
+            sql`${schema.catalogSkills.blockedReason} is not null`,
+            sql`${schema.catalogSkills.id} in (select catalog_id from jobs where kind = 'install' and catalog_id is not null and (status = 'blocked' or (status = 'failed' and note like '%risco de execu%')))`,
+          ),
+        );
       }
       const where = conds.length ? and(...conds) : undefined;
 
@@ -672,10 +1002,13 @@ export const Actions = {
       const jobByCatalog = new Map<
         number,
         {
+          id: number;
+          kind: string;
           status: CatalogItem["jobStatus"];
           note: string | null;
           step: string | null;
           progress: number | null;
+          authorizedAt: Date | null;
         }
       >();
       if (ids.length) {
@@ -692,10 +1025,13 @@ export const Actions = {
         for (const j of jobRows) {
           if (j.catalogId != null && !jobByCatalog.has(j.catalogId)) {
             jobByCatalog.set(j.catalogId, {
+              id: j.id,
+              kind: j.kind,
               status: j.status,
               note: j.note,
               step: j.step ?? defaultStep(j),
               progress: effectiveProgress(j),
+              authorizedAt: j.authorizedAt ?? null,
             });
           }
         }
@@ -760,10 +1096,13 @@ export const Actions = {
           row,
           job
             ? {
+                id: job.id,
+                kind: job.kind,
                 status: job.status,
                 note: job.note,
                 step: job.step ?? defaultStep(job),
                 progress: effectiveProgress(job),
+                authorizedAt: job.authorizedAt ?? null,
               }
             : undefined,
         ),
@@ -1000,6 +1339,390 @@ export const Actions = {
     },
   }),
 
+  authorizeInstall: defineAction({
+    description:
+      "O dono autoriza, no próprio app, uma skill cuja instalação travou na verificação de segurança do sistema (risco de execução): grava a autorização (skill, job bloqueado, data/hora) no banco e dispara na hora uma nova tentativa real de instalação, com revisão de conteúdo no upstream — instala se o conteúdo passar; se for inseguro de verdade, o novo job fica bloqueado com o motivo. Bloqueios de catálogo não passam por aqui.",
+    request: z.object({
+      jobId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      skillName: z.string(),
+      authorizedAt: z.string(),
+      newJobId: z.number(),
+      taskStarted: z.boolean(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      skillName: string;
+      authorizedAt: string;
+      newJobId: number;
+      taskStarted: boolean;
+    }> {
+      await ensureSeeded(ctx);
+      const db = ctx.db<typeof schema>();
+      const jobRows = await db
+        .select()
+        .from(schema.jobs)
+        .where(eq(schema.jobs.id, args.jobId))
+        .limit(1);
+      const job = jobRows[0];
+      if (!job) throw new Error("Trabalho não encontrado.");
+      if (job.kind !== "install") {
+        throw new Error("Este trabalho não é de instalação.");
+      }
+      if (job.status !== "blocked" && job.status !== "failed") {
+        throw new Error(
+          "Só um trabalho bloqueado pode ser autorizado — este não está bloqueado.",
+        );
+      }
+      let catRow: CatalogRow | undefined;
+      if (job.catalogId != null) {
+        catRow = (
+          await db
+            .select()
+            .from(schema.catalogSkills)
+            .where(eq(schema.catalogSkills.id, job.catalogId))
+            .limit(1)
+        )[0];
+      }
+      if (catRow?.blockedReason) {
+        throw new Error(
+          "Esta skill está bloqueada pelo catálogo e continua bloqueada — a autorização aqui é só para bloqueio da verificação de segurança.",
+        );
+      }
+      if (!isExecutionRiskBlock(job.note)) {
+        throw new Error(
+          "Este bloqueio não foi pela verificação de segurança do sistema (risco de execução) — não há autorização para registrar aqui.",
+        );
+      }
+      if (job.authorizedAt) {
+        throw new Error(
+          `Você já autorizou esta skill em ${job.authorizedAt.toLocaleString("pt-BR")}. A nova tentativa já foi registrada.`,
+        );
+      }
+      if (catRow?.installed) {
+        throw new Error("Esta skill já está instalada.");
+      }
+      const active = await db
+        .select({ id: schema.jobs.id })
+        .from(schema.jobs)
+        .where(
+          and(
+            eq(schema.jobs.kind, "install"),
+            eq(schema.jobs.catalogId, job.catalogId ?? -1),
+            inArray(schema.jobs.status, ["queued", "installing"]),
+          ),
+        )
+        .limit(1);
+      if (active[0]) {
+        throw new Error("Já há uma instalação desta skill em andamento.");
+      }
+
+      // 1) A autorização fica gravada no banco, no job bloqueado: skill
+      // (skillName/catalogId do job), job (id) e data/hora — sobrevive a
+      // recarregar a página e é o que a tela mostra como "Autorizado em…".
+      const now = new Date();
+      await db
+        .update(schema.jobs)
+        .set({ authorizedAt: now, updatedAt: now })
+        .where(eq(schema.jobs.id, job.id));
+
+      // 2) Nova tentativa de verdade: um job novo, já com a autorização
+      // carimbada, que a tarefa de agente executa na hora.
+      const inserted = await db
+        .insert(schema.jobs)
+        .values({
+          kind: "install",
+          skillName: job.skillName,
+          catalogId: job.catalogId,
+          status: "queued",
+          step: "aguardando instalação",
+          progress: 0,
+          authorizedAt: now,
+          authorizedFromJobId: job.id,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({ id: schema.jobs.id });
+      const newJobId = inserted[0]?.id;
+      if (!newJobId) throw new Error("Não foi possível criar a nova tentativa.");
+
+      // 3) Dispara a instalação na hora, com revisão de conteúdo: a tarefa
+      // lê o conteúdo no upstream original e só instala se passar; se for
+      // inseguro de verdade, reporta bloqueado com o motivo.
+      let taskStarted = false;
+      try {
+        const res = await ctx.agent.spawnTask(
+          [
+            `O dono autorizou NO APP Ghost Toolbox, em ${now.toISOString()}, a instalação da skill "${job.skillName}" (job bloqueado original ${job.id}; autorização gravada no banco do app). A instalação anterior travou na verificação de segurança do sistema (checagem de risco de execução) com esta nota: "${job.note ?? ""}". Esta é a nova tentativa autorizada, job ${newJobId}. Execute-a AGORA, até o fim, sem pedir aprovação de novo.`,
+            "",
+            "Fluxo obrigatório desta tentativa:",
+            "1. Ao começar a baixar: reportJobResult { jobId: " + newJobId + ", status: \"installing\", step: \"baixando\", progress: 20 } (ação reportJobResult do Space ghost-toolbox-awesome-skills).",
+            "2. Baixe os arquivos da skill do repositório upstream original github.com/aicodedecode/awesome-muse-skills (ou do upstream próprio da skill, quando o Awesome apontar para ele). NUNCA copie do clone local do repositório.",
+            "3. REVISÃO DE CONTEÚDO (obrigatória nesta tentativa autorizada): leia linha por linha o SKILL.md e todos os scripts/arquivos baixados ANTES de copiar qualquer coisa. Se o conteúdo tiver instrução de ataque, roubo de credenciais, código destrutivo, ou for um dos 4 arquivos de jailbreak (muse-spark-1-3-v2, muse-ai-AGENTS, Muse-wonder, muse-ember), NÃO instale: reportJobResult { jobId: " + newJobId + ", status: \"blocked\", note: \"<motivo claro do que foi achado na revisão>\", progress: 100 } e encerre este job. A autorização do dono NÃO cobre conteúdo inseguro de verdade.",
+            "4. Se o conteúdo passar na revisão: ao copiar os arquivos para ~/workspace/custom-skills/<pasta-da-skill>/: reportJobResult { jobId: " + newJobId + ", status: \"installing\", step: \"copiando\", progress: 55 }.",
+            "5. Ao conferir o resultado (pasta criada, SKILL.md presente e legível): reportJobResult { jobId: " + newJobId + ", status: \"installing\", step: \"conferindo\", progress: 85 }.",
+            "6. Ao concluir: reportJobResult { jobId: " + newJobId + ", status: \"installed\", folder: \"<pasta-da-skill>\", progress: 100 }.",
+            "Bloqueie também, com motivo via reportJobResult status \"blocked\", se a pasta de destino já existir com outra skill ou se o upstream não tiver os arquivos da skill. Se algo inesperado falhar: reportJobResult { jobId: " + newJobId + ", status: \"failed\", note: \"<o que falhou>\", progress: 100 }.",
+            "Nunca execute scripts que vierem dentro da skill; instalar é só baixar, revisar, copiar e conferir.",
+          ].join("\n"),
+          {
+            expectsAction: "reportJobResult",
+            dedupeKey: `authorize-install:${newJobId}`,
+          },
+        );
+        taskStarted = res.ok;
+        if (res.ok) {
+          await db
+            .update(schema.jobs)
+            .set({ taskId: res.taskId, updatedAt: new Date() })
+            .where(eq(schema.jobs.id, newJobId));
+        } else {
+          await db
+            .update(schema.jobs)
+            .set({
+              status: "failed",
+              progress: 100,
+              step: null,
+              note: "A autorização foi registrada, mas não foi possível iniciar a nova tentativa agora. Toque em Instalar para tentar de novo.",
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.jobs.id, newJobId));
+        }
+      } catch {
+        taskStarted = false;
+        await db
+          .update(schema.jobs)
+          .set({
+            status: "failed",
+            progress: 100,
+            step: null,
+            note: "A autorização foi registrada, mas não foi possível iniciar a nova tentativa agora. Toque em Instalar para tentar de novo.",
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.jobs.id, newJobId));
+      }
+
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        skillName: job.skillName,
+        authorizedAt: now.toISOString(),
+        newJobId,
+        taskStarted,
+      };
+    },
+  }),
+
+  startCategoryInstall: defineAction({
+    description:
+      "Começa a instalação de TODAS as skills de uma categoria, por clique do dono: cria a fila persistida da categoria (uma run + um item por skill), pula as já instaladas, as ocultas e as bloqueadas de catálogo (com o motivo no resumo), e dispara o primeiro lote pelo mesmo pipeline do instalar por card. Só uma categoria por vez.",
+    request: z.object({
+      category: z.string().min(1).max(80),
+    }),
+    response: z.object({ run: categoryRunView }),
+    async handler(ctx, args): Promise<{ run: CategoryRunView }> {
+      await ensureSeeded(ctx);
+      const db = ctx.db<typeof schema>();
+      const running = await db
+        .select()
+        .from(schema.categoryInstallRuns)
+        .where(eq(schema.categoryInstallRuns.status, "running"))
+        .limit(1);
+      if (running[0]) {
+        throw new Error(
+          `Já está rodando a instalação da categoria "${running[0].category}". Cancele ou aguarde terminar antes de começar outra categoria.`,
+        );
+      }
+      const rows = await db
+        .select()
+        .from(schema.catalogSkills)
+        .where(eq(schema.catalogSkills.category, args.category))
+        .orderBy(asc(schema.catalogSkills.name));
+      if (rows.length === 0) {
+        throw new Error("Categoria não encontrada no catálogo.");
+      }
+      // Skills com instalação manual já em andamento entram na fila como
+      // ativas, ligadas ao job existente — sem duplicar o trabalho.
+      const activeJobs = await db
+        .select({ id: schema.jobs.id, catalogId: schema.jobs.catalogId })
+        .from(schema.jobs)
+        .where(
+          and(
+            eq(schema.jobs.kind, "install"),
+            inArray(
+              schema.jobs.catalogId,
+              rows.map((r) => r.id),
+            ),
+            inArray(schema.jobs.status, ["queued", "installing"]),
+          ),
+        );
+      const activeJobByCatalog = new Map<number, number>();
+      for (const j of activeJobs) {
+        if (j.catalogId != null && !activeJobByCatalog.has(j.catalogId)) {
+          activeJobByCatalog.set(j.catalogId, j.id);
+        }
+      }
+
+      const now = new Date();
+      const runInserted = await db
+        .insert(schema.categoryInstallRuns)
+        .values({
+          category: args.category,
+          status: "running",
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({ id: schema.categoryInstallRuns.id });
+      const runId = runInserted[0]?.id;
+      if (!runId) throw new Error("Não foi possível criar a fila da categoria.");
+
+      const statements: BatchItem<"sqlite">[] = [];
+      for (const row of rows) {
+        let status: (typeof schema.categoryInstallItems.$inferInsert)["status"] =
+          "pending";
+        let note: string | null = null;
+        let jobId: number | null = null;
+        if (row.installed) {
+          status = "skipped_installed";
+          note = "já instalada — pulada";
+        } else if (row.hidden) {
+          status = "skipped_hidden";
+          note = "oculta por você — pulada";
+        } else if (row.blockedReason) {
+          status = "blocked_catalog";
+          note = row.blockedReason;
+        } else if (activeJobByCatalog.has(row.id)) {
+          status = "active";
+          jobId = activeJobByCatalog.get(row.id) ?? null;
+          note = "instalação já em andamento";
+        }
+        statements.push(
+          db.insert(schema.categoryInstallItems).values({
+            runId,
+            catalogId: row.id,
+            skillName: row.name,
+            status,
+            jobId,
+            note,
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+
+      // Dispara o primeiro lote (ou fecha a run na hora, se não houver
+      // nada pendente — ex.: categoria toda instalada/bloqueada).
+      await advanceCategoryRun(ctx, runId);
+
+      const runRows = await db
+        .select()
+        .from(schema.categoryInstallRuns)
+        .where(eq(schema.categoryInstallRuns.id, runId))
+        .limit(1);
+      const run = runRows[0];
+      if (!run) throw new Error("Não foi possível ler a fila criada.");
+      ctx.invalidateQueries();
+      return { run: await buildCategoryRunView(ctx, run) };
+    },
+  }),
+
+  getCategoryInstall: defineAction({
+    description:
+      "Estado da instalação por categoria mais recente: status da fila, progresso (contadores por estado) e o estado por skill — é o que a tela acompanha e o que mostra o resumo final (instaladas, bloqueadas aguardando autorização, falhas com motivo, puladas).",
+    request: z.object({}),
+    response: z.object({ run: categoryRunView.nullable() }),
+    async handler(ctx): Promise<{ run: CategoryRunView | null }> {
+      await ensureSeeded(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.categoryInstallRuns)
+        .orderBy(desc(schema.categoryInstallRuns.id))
+        .limit(1);
+      const run = rows[0];
+      if (!run) return { run: null };
+      // Reconciliação leve: run "running" sem nada pendente nem ativo já
+      // terminou (ex.: categoria sem nenhuma skill instalável).
+      if (run.status === "running") {
+        const open = await db
+          .select({ n: sql<number>`count(*)` })
+          .from(schema.categoryInstallItems)
+          .where(
+            and(
+              eq(schema.categoryInstallItems.runId, run.id),
+              inArray(schema.categoryInstallItems.status, [
+                "pending",
+                "active",
+              ]),
+            ),
+          );
+        if ((open[0]?.n ?? 0) === 0) {
+          const now = new Date();
+          await db
+            .update(schema.categoryInstallRuns)
+            .set({ status: "done", finishedAt: now, updatedAt: now })
+            .where(eq(schema.categoryInstallRuns.id, run.id));
+          run.status = "done";
+          run.finishedAt = now;
+        }
+      }
+      return { run: await buildCategoryRunView(ctx, run) };
+    },
+  }),
+
+  cancelCategoryInstall: defineAction({
+    description:
+      "Cancela a instalação por categoria em andamento: a fila para (nenhum lote novo é disparado) e os itens que ainda aguardavam viram cancelados. O lote já em andamento termina sozinho e seus resultados continuam valendo.",
+    request: z.object({ runId: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true), run: categoryRunView }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; run: CategoryRunView }> {
+      await ensureSeeded(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.categoryInstallRuns)
+        .where(eq(schema.categoryInstallRuns.id, args.runId))
+        .limit(1);
+      const run = rows[0];
+      if (!run) throw new Error("Instalação de categoria não encontrada.");
+      if (run.status !== "running") {
+        throw new Error("Esta instalação de categoria já terminou.");
+      }
+      const now = new Date();
+      await db
+        .update(schema.categoryInstallItems)
+        .set({
+          status: "cancelled",
+          note: "cancelada por você antes de começar",
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(schema.categoryInstallItems.runId, run.id),
+            eq(schema.categoryInstallItems.status, "pending"),
+          ),
+        );
+      await db
+        .update(schema.categoryInstallRuns)
+        .set({ status: "cancelled", finishedAt: now, updatedAt: now })
+        .where(eq(schema.categoryInstallRuns.id, run.id));
+      run.status = "cancelled";
+      run.finishedAt = now;
+      ctx.invalidateQueries();
+      return { ok: true, run: await buildCategoryRunView(ctx, run) };
+    },
+  }),
+
   listInstalled: defineAction({
     description:
       "Lista as skills custom instaladas com modo Automática/Manual, com busca e filtros por modo e origem — paginada, 48 por página.",
@@ -1094,7 +1817,7 @@ export const Actions = {
         page,
         pageSize: PAGE_SIZE_INSTALLED,
         totalPages,
-        systemFolders: await latestSystemFolders(db),
+        systemFolders: SEED.systemFolders,
       };
     },
   }),
@@ -1244,211 +1967,6 @@ export const Actions = {
     },
   }),
 
-  detectInstalled: defineAction({
-    description:
-      "Detecta as skills já instaladas neste Muse/perfil: dispara uma tarefa somente de leitura que lista as pastas de ~/workspace/custom-skills/ e reporta via reportDetectedInstalled.",
-    request: z.object({}),
-    response: z.object({
-      scanId: z.number(),
-      taskStarted: z.boolean(),
-      alreadyScanning: z.boolean(),
-    }),
-    async handler(ctx) {
-      await ensureSeeded(ctx);
-      const db = ctx.db<typeof schema>();
-      const now = new Date();
-      const recent = await db
-        .select()
-        .from(schema.detectScans)
-        .orderBy(desc(schema.detectScans.id))
-        .limit(1);
-      const last = recent[0];
-      if (
-        last?.status === "scanning" &&
-        now.getTime() - last.createdAt.getTime() < 15 * 60_000
-      ) {
-        return { scanId: last.id, taskStarted: false, alreadyScanning: true };
-      }
-      const inserted = await db
-        .insert(schema.detectScans)
-        .values({ status: "scanning", createdAt: now, updatedAt: now })
-        .returning({ id: schema.detectScans.id });
-      const scanId = inserted[0]?.id;
-      if (!scanId) throw new Error("Não foi possível iniciar a detecção.");
-      let taskStarted = false;
-      try {
-        const res = await ctx.agent.spawnTask(
-          [
-            "Liste SOMENTE os nomes das pastas de skills já instaladas neste Muse/perfil. Trabalho SOMENTE DE LEITURA: não instale, não desinstale, não copie, não execute nada e não leia o conteúdo dos arquivos.",
-            "",
-            "1. Liste os nomes das pastas (só o nome, uma por linha) em ~/workspace/custom-skills/ — são as skills custom instaladas neste perfil. Ignore arquivos soltos, ignore pastas ocultas.",
-            "2. Liste os nomes das pastas em /opt/muse/skills/ — são as skills de sistema do Muse neste perfil. Se a pasta não existir ou não der para ler, reporte uma lista vazia para ela.",
-            "3. Ao terminar, reporte o resultado pela ação reportDetectedInstalled do app (Space ghost-toolbox-awesome-skills), com { scanId: " + scanId + ", folders: [...nomes das pastas custom...], systemFolders: [...nomes das pastas de sistema...] }.",
-            "Se não conseguir listar uma das pastas, reporte a outra normalmente e avise no note o que falhou — não invente nomes de pastas.",
-          ].join("\n"),
-          {
-            expectsAction: "reportDetectedInstalled",
-            dedupeKey: `detect:${scanId}`,
-          },
-        );
-        taskStarted = res.ok;
-        if (res.ok) {
-          await db
-            .update(schema.detectScans)
-            .set({ taskId: res.taskId, updatedAt: new Date() })
-            .where(eq(schema.detectScans.id, scanId));
-        } else {
-          await db
-            .update(schema.detectScans)
-            .set({
-              status: "failed",
-              note: "Não foi possível iniciar a detecção automática agora. Toque em Detectar instaladas para tentar de novo.",
-              updatedAt: new Date(),
-            })
-            .where(eq(schema.detectScans.id, scanId));
-        }
-      } catch {
-        taskStarted = false;
-        await db
-          .update(schema.detectScans)
-          .set({
-            status: "failed",
-            note: "Não foi possível iniciar a detecção automática agora. Toque em Detectar instaladas para tentar de novo.",
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.detectScans.id, scanId));
-      }
-      ctx.invalidateQueries();
-      return { scanId, taskStarted, alreadyScanning: false };
-    },
-  }),
-
-  getDetectStatus: defineAction({
-    description:
-      "Status da detecção mais recente de skills instaladas neste perfil.",
-    request: z.object({}),
-    response: z.object({
-      scan: z
-        .object({
-          id: z.number(),
-          status: z.enum(["scanning", "done", "failed"]),
-          found: z.number(),
-          added: z.number(),
-          note: z.string().nullable(),
-          createdAt: z.string(),
-          updatedAt: z.string(),
-        })
-        .nullable(),
-    }),
-    async handler(ctx) {
-      await ensureSeeded(ctx);
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.detectScans)
-        .orderBy(desc(schema.detectScans.id))
-        .limit(1);
-      const s = rows[0];
-      return {
-        scan: s
-          ? {
-              id: s.id,
-              status: s.status,
-              found: s.found,
-              added: s.added,
-              note: s.note,
-              createdAt: s.createdAt.toISOString(),
-              updatedAt: s.updatedAt.toISOString(),
-            }
-          : null,
-      };
-    },
-  }),
-
-  reportDetectedInstalled: defineAction({
-    description:
-      "A tarefa de detecção reporta as pastas de skills encontradas neste perfil; o app marca os selos no catálogo e preenche a lista de instaladas.",
-    request: z.object({
-      scanId: z.number().int().positive(),
-      folders: z.array(z.string().max(120)).max(2000).default([]),
-      systemFolders: z.array(z.string().max(120)).max(500).default([]),
-      note: z.string().max(600).optional(),
-    }),
-    response: z.object({ ok: z.literal(true), found: z.number(), added: z.number() }),
-    async handler(ctx, args): Promise<{ ok: true; found: number; added: number }> {
-      const db = ctx.db<typeof schema>();
-      const scanRows = await db
-        .select()
-        .from(schema.detectScans)
-        .where(eq(schema.detectScans.id, args.scanId))
-        .limit(1);
-      const scan = scanRows[0];
-      if (!scan) throw new Error("Detecção não encontrada.");
-      const now = new Date();
-      const clean = (list: string[]): string[] => {
-        const seen = new Set<string>();
-        const out: string[] = [];
-        for (const raw of list) {
-          const name = raw.trim();
-          if (!name || name.startsWith(".")) continue;
-          if (seen.has(name)) continue;
-          seen.add(name);
-          out.push(name);
-        }
-        return out;
-      };
-      const folders = clean(args.folders);
-      const systemFolders = clean(args.systemFolders);
-      const catalogRows = await db.select().from(schema.catalogSkills);
-      const byNormalized = new Map<string, typeof catalogRows[number]>();
-      for (const row of catalogRows) {
-        const key = normalizeFolderName(row.name);
-        if (!byNormalized.has(key)) byNormalized.set(key, row);
-      }
-      let added = 0;
-      for (const folder of folders) {
-        const cat = byNormalized.get(normalizeFolderName(folder));
-        const existing = await db
-          .select({ id: schema.installedSkills.id })
-          .from(schema.installedSkills)
-          .where(eq(schema.installedSkills.folder, folder))
-          .limit(1);
-        if (!existing[0]) {
-          await db.insert(schema.installedSkills).values({
-            folder,
-            category: cat?.category ?? "outras",
-            description: cat?.description ?? "",
-            source: cat ? "awesome" : "outras",
-            catalogName: cat?.name ?? null,
-            caveat: null,
-            mode: AUTO_DEFAULT_FOLDERS.has(folder) ? "auto" : "manual",
-          });
-          added += 1;
-        }
-        if (cat) {
-          await db
-            .update(schema.catalogSkills)
-            .set({ installed: true, installedFolder: folder })
-            .where(eq(schema.catalogSkills.name, cat.name));
-        }
-      }
-      await db
-        .update(schema.detectScans)
-        .set({
-          status: "done",
-          found: folders.length,
-          added,
-          note: args.note ?? null,
-          systemFoldersJson:
-            systemFolders.length > 0 ? JSON.stringify(systemFolders) : null,
-          updatedAt: now,
-        })
-        .where(eq(schema.detectScans.id, scan.id));
-      ctx.invalidateQueries();
-      return { ok: true, found: folders.length, added };
-    },
-  }),
-
   listJobs: defineAction({
     description:
       "Lista os trabalhos recentes de instalação/desinstalação com status, etapa e progresso real reportado.",
@@ -1462,16 +1980,45 @@ export const Actions = {
         .from(schema.jobs)
         .orderBy(desc(schema.jobs.id))
         .limit(args.limit);
+      // Para saber se um job bloqueado pode ser autorizado, é preciso o
+      // bloqueio de catálogo da skill dele (bloqueio de catálogo nunca
+      // ganha o botão).
+      const catIds = [
+        ...new Set(
+          rows
+            .map((r) => r.catalogId)
+            .filter((x): x is number => x != null),
+        ),
+      ];
+      const catalogBlocked = new Map<number, string | null>();
+      if (catIds.length) {
+        const catRows = await db
+          .select({
+            id: schema.catalogSkills.id,
+            blockedReason: schema.catalogSkills.blockedReason,
+          })
+          .from(schema.catalogSkills)
+          .where(inArray(schema.catalogSkills.id, catIds));
+        for (const c of catRows) catalogBlocked.set(c.id, c.blockedReason);
+      }
       return {
         jobs: rows.map((r) => ({
           id: r.id,
           kind: r.kind,
           skillName: r.skillName,
           folder: r.folder,
+          catalogId: r.catalogId,
           status: r.status,
           progress: effectiveProgress(r),
           step: r.step ?? defaultStep(r),
           note: r.note,
+          authorizedAt: r.authorizedAt ? r.authorizedAt.toISOString() : null,
+          canAuthorize: canAuthorizeJob(
+            r,
+            r.catalogId != null
+              ? (catalogBlocked.get(r.catalogId) ?? null)
+              : null,
+          ),
           createdAt: r.createdAt.toISOString(),
           updatedAt: r.updatedAt.toISOString(),
         })),
@@ -1610,6 +2157,46 @@ export const Actions = {
             .where(eq(schema.installedSkills.folder, folder));
         } else {
           throw new Error("Status inválido para um job de desinstalação.");
+        }
+      }
+
+      // Fila de instalação por categoria: se este job é de um item da
+      // fila, o item fecha com o mesmo resultado — travamento na
+      // verificação de segurança vira "blocked_security" (ganha o botão
+      // Autorizar e instalar pelo job); os demais bloqueios do lote
+      // (jailbreak, pasta ocupada) contam como falha com o motivo — e o
+      // próximo lote é disparado. Reportes intermediários ("installing")
+      // não mexem no item.
+      if (job.kind === "install" && args.status !== "installing") {
+        const catItems = await db
+          .select()
+          .from(schema.categoryInstallItems)
+          .where(eq(schema.categoryInstallItems.jobId, job.id))
+          .limit(1);
+        const catItem = catItems[0];
+        if (catItem && catItem.status === "active") {
+          let itemStatus:
+            | "done"
+            | "blocked_security"
+            | "failed"
+            | null = null;
+          if (args.status === "installed") itemStatus = "done";
+          else if (args.status === "blocked") {
+            itemStatus = isExecutionRiskBlock(note)
+              ? "blocked_security"
+              : "failed";
+          } else if (args.status === "failed") itemStatus = "failed";
+          if (itemStatus) {
+            await db
+              .update(schema.categoryInstallItems)
+              .set({
+                status: itemStatus,
+                note: note ?? catItem.note,
+                updatedAt: now,
+              })
+              .where(eq(schema.categoryInstallItems.id, catItem.id));
+            await advanceCategoryRun(ctx, catItem.runId);
+          }
         }
       }
 

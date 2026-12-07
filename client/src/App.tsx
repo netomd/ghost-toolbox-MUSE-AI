@@ -15,6 +15,8 @@ type CatalogItem = ApiResponse<typeof api, "listCatalog">["items"][number];
 type InstalledItem = ApiResponse<typeof api, "listInstalled">["items"][number];
 type JobItem = ApiResponse<typeof api, "listJobs">["jobs"][number];
 type CategoryRow = ApiResponse<typeof api, "listCategories">["categories"][number];
+type CategoryRun = NonNullable<ApiResponse<typeof api, "getCategoryInstall">["run"]>;
+type CategoryRunItem = CategoryRun["items"][number];
 
 type CatalogFilter = "all" | "not_installed" | "installed" | "recommended" | "blocked" | "hidden";
 
@@ -94,6 +96,18 @@ function categoryLabel(category: string): string {
 
 const nf = new Intl.NumberFormat("pt-BR");
 
+function formatDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(d);
+}
+
 function timeAgo(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime();
   const min = Math.floor(diff / 60000);
@@ -146,6 +160,7 @@ const I = {
   eyeOff:
     "M3 3l18 18M10.6 5.1A9.8 9.8 0 0 1 12 5c5 0 8.5 4.5 10 7-.5 1-1.4 2.3-2.7 3.5M6.6 6.9C4.9 8.3 3.6 10 2 12c1.5 2.5 5 7 10 7 1.5 0 2.9-.4 4.1-1M9.9 9.9a3 3 0 0 0 4.2 4.2",
   eye: "M2 12c1.5-2.5 5-7 10-7s8.5 4.5 10 7c-1.5 2.5-5 7-10 7S3.5 14.5 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+  shield: "M12 3l7 2.8V11c0 4.6-3 7.7-7 9.2C8 18.7 5 15.6 5 11V5.8zM9.2 11.6l2 2 3.8-4.4",
 };
 
 // ---------------------------------------------------------------------------
@@ -190,6 +205,52 @@ function JobStatusBadge({ job }: { job: JobItem }) {
   if (job.status === "done") return <Badge tone="gray">Desinstalada</Badge>;
   if (job.status === "blocked") return <Badge tone="red">Bloqueada</Badge>;
   return <Badge tone="red">Falhou</Badge>;
+}
+
+// ---------------------------------------------------------------------------
+// Autorizar e instalar — só para jobs bloqueados pela verificação de
+// segurança do sistema (risco de execução). O clique chama a ação
+// authorizeInstall, que grava a autorização no banco (skill, job,
+// data/hora) e dispara a nova tentativa de verdade, com revisão de
+// conteúdo no upstream. Depois de autorizada, o botão some e entra o
+// registro "Autorizado em <data>", que vem do banco e sobrevive a
+// recarregar a página. Bloqueios de catálogo nunca mostram este botão.
+// ---------------------------------------------------------------------------
+
+function AuthorizeInstallButton({
+  skillName,
+  onAuthorize,
+  authorizing,
+  full = false,
+}: {
+  skillName: string;
+  onAuthorize: () => void;
+  authorizing: boolean;
+  full?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onAuthorize}
+      disabled={authorizing}
+      aria-label={`Autorizar e instalar ${skillName}`}
+      className={`flex min-h-10 items-center justify-center gap-2 rounded-xl bg-amber-400 px-3.5 text-[13.5px] font-bold text-black transition hover:brightness-110 disabled:opacity-50 ${
+        full ? "w-full" : ""
+      }`}
+    >
+      <Icon d={I.shield} size={15} />
+      {authorizing ? "Autorizando…" : "Autorizar e instalar"}
+    </button>
+  );
+}
+
+function AuthorizedNote({ authorizedAt }: { authorizedAt: string }) {
+  return (
+    <p className="flex items-center gap-1.5 text-[12.5px] font-semibold text-amber-300">
+      <Icon d={I.shield} size={14} />
+      Autorizado em {formatDateTime(authorizedAt)} por você
+    </p>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +363,11 @@ function InstallProgressBar() {
                   <span className="mono min-w-0 flex-1 truncate font-semibold">
                     {j.skillName}
                   </span>
+                  {j.authorizedAt && (
+                    <span className="shrink-0 font-semibold text-amber-300">
+                      autorizada por você
+                    </span>
+                  )}
                   <span className="shrink-0 text-[var(--dim)]">{jobStepLabel(j)}</span>
                   {j.progress != null && (
                     <span className="mono shrink-0 font-bold text-sky-300">{j.progress}%</span>
@@ -402,43 +468,6 @@ export function App() {
       (query.state.data?.activeJobs ?? 0) > 0 ? 5000 : false,
   });
 
-  // Detecção de instaladas no perfil de quem usa (versão para compartilhar):
-  // o banco começa vazio, então na primeira abertura com 0 instaladas o app
-  // dispara detectInstalled uma vez — a tarefa lista as pastas de skills
-  // DESTE perfil e os selos/lista passam a refletir o que existe aqui.
-  const queryClientApp = useQueryClient();
-  const detectStatus = useQuery({
-    queryKey: ["detectStatus"],
-    queryFn: () => api.getDetectStatus({}),
-    staleTime: 5_000,
-    refetchInterval: (query) =>
-      query.state.data?.scan?.status === "scanning" ? 3000 : false,
-  });
-  const detectMutation = useMutation({
-    mutationFn: async () => await api.detectInstalled({}),
-    onSuccess: () => {
-      void queryClientApp.invalidateQueries({ queryKey: ["detectStatus"] });
-    },
-  });
-  const detectTriedRef = useRef(false);
-  const detectMutateRef = useRef(detectMutation.mutate);
-  detectMutateRef.current = detectMutation.mutate;
-  useEffect(() => {
-    if (!overview.data || overview.data.installedTotal > 0) return;
-    if (detectTriedRef.current) return;
-    const scan = detectStatus.data?.scan;
-    if (scan?.status === "scanning" || scan?.status === "done") return;
-    if (detectStatus.isPending) return;
-    detectTriedRef.current = true;
-    detectMutateRef.current();
-  }, [overview.data, detectStatus.data, detectStatus.isPending]);
-  useEffect(() => {
-    if (detectStatus.data?.scan?.status !== "done") return;
-    void queryClientApp.invalidateQueries({ queryKey: ["overview"] });
-    void queryClientApp.invalidateQueries({ queryKey: ["installed"] });
-    void queryClientApp.invalidateQueries({ queryKey: ["catalog"] });
-  }, [detectStatus.data?.scan?.status]);
-
   return (
     <div className="min-h-screen">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
@@ -520,14 +549,6 @@ export function App() {
       </header>
 
       <InstallProgressBar />
-      {detectStatus.data?.scan?.status === "scanning" && (
-        <div className="mx-auto w-full max-w-[1440px] px-3 pt-2 sm:px-5" role="status">
-          <div className="glass rounded-2xl px-4 py-3 text-[13.5px]">
-            Detectando suas skills instaladas neste perfil… os selos e a lista de Instaladas
-            atualizam sozinhos quando terminar.
-          </div>
-        </div>
-      )}
 
       <main className="mx-auto w-full max-w-[1440px] px-3 pb-28 pt-4 sm:px-5">
         {tab === "install" ? (
@@ -543,6 +564,206 @@ export function App() {
           snapshot de 06/12/2026 · {overview.data.systemTotal} skills de sistema do Muse não
           aparecem para desinstalar.
         </footer>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Instalação por categoria — painel da fila
+//
+// Mostra a run mais recente de "Instalar todas desta categoria": barra
+// geral com o progresso REAL (itens fechados / total da fila), o estado
+// por skill (instalando agora, instaladas, bloqueadas, falhas e puladas,
+// sempre com o motivo), o botão de cancelar enquanto roda e, no fim, o
+// resumo completo. A fila vive no banco — recarregar a página não perde
+// nada; este painel só lê o estado pela ação getCategoryInstall.
+// ---------------------------------------------------------------------------
+
+function categoryItemLabel(item: CategoryRunItem): { text: string; tone: "green" | "blue" | "amber" | "red" | "gray" } {
+  switch (item.status) {
+    case "active":
+      return { text: "Instalando…", tone: "blue" };
+    case "done":
+      return { text: "Instalada", tone: "green" };
+    case "blocked_security":
+      return { text: "Bloqueada — aguardando autorização", tone: "amber" };
+    case "blocked_catalog":
+      return { text: "Bloqueada no catálogo — pulada", tone: "red" };
+    case "failed":
+      return { text: "Falhou", tone: "red" };
+    case "skipped_installed":
+      return { text: "Já instalada — pulada", tone: "gray" };
+    case "skipped_hidden":
+      return { text: "Oculta — pulada", tone: "gray" };
+    case "cancelled":
+      return { text: "Cancelada", tone: "gray" };
+    default:
+      return { text: "Na fila", tone: "gray" };
+  }
+}
+
+function CategoryRunPanel({
+  run,
+  onCancel,
+  cancelling,
+  onAuthorize,
+  authorizing,
+  onDismiss,
+}: {
+  run: CategoryRun;
+  onCancel: () => void;
+  cancelling: boolean;
+  onAuthorize: (jobId: number, name: string) => void;
+  authorizing: boolean;
+  onDismiss: () => void;
+}) {
+  const c = run.counts;
+  const processed = run.total - c.pending - c.active;
+  const pct = run.total > 0 ? Math.round((processed / run.total) * 100) : 100;
+  const running = run.status === "running";
+  const skipped = c.skippedInstalled + c.skippedHidden;
+  const problems = run.items.filter(
+    (i) => i.status === "failed" || i.status === "blocked_catalog" || i.status === "blocked_security",
+  );
+  const recent = [...run.items].slice(-10).reverse();
+
+  return (
+    <div className="glass mt-3 rounded-2xl px-4 py-3.5" role="status">
+      <div className="flex flex-wrap items-center gap-2.5">
+        <span className="text-sky-300">
+          <Icon d={I.download} size={16} />
+        </span>
+        <p className="flex-1 text-[14px] font-bold">
+          {running
+            ? `Instalando a categoria ${categoryLabel(run.category)}…`
+            : run.status === "cancelled"
+              ? `Instalação da categoria ${categoryLabel(run.category)} cancelada`
+              : `Resumo — categoria ${categoryLabel(run.category)}`}
+        </p>
+        {running ? (
+          <button
+            type="button"
+            disabled={cancelling}
+            onClick={onCancel}
+            aria-label={`Cancelar a instalação da categoria ${categoryLabel(run.category)}`}
+            className="flex min-h-9 items-center gap-1.5 rounded-lg bg-red-500/15 px-3 text-[12.5px] font-bold text-red-300 transition hover:bg-red-500/25 disabled:opacity-50"
+          >
+            <Icon d={I.x} size={14} />
+            {cancelling ? "Cancelando…" : "Cancelar"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Fechar o resumo da instalação da categoria"
+            className="flex min-h-9 items-center gap-1.5 rounded-lg bg-white/7 px-3 text-[12.5px] font-semibold text-[var(--dim)] transition hover:text-[var(--text)]"
+          >
+            <Icon d={I.x} size={14} />
+            Fechar resumo
+          </button>
+        )}
+      </div>
+
+      <div
+        className="progress-track mt-3 h-2 rounded-full"
+        role="progressbar"
+        aria-label={`Progresso da instalação da categoria ${categoryLabel(run.category)}`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+      >
+        <div
+          className="progress-fill h-full rounded-full bg-[var(--accent)]"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <p className="mt-2 text-[12.5px] text-[var(--dim)]">
+        {processed} de {run.total} skills concluídas ({pct}%)
+        {c.active > 0 && <> · {c.active} instalando agora</>}
+        {c.pending > 0 && <> · {c.pending} na fila</>}
+      </p>
+
+      <div className="mt-2.5 flex flex-wrap gap-1.5">
+        <Badge tone="green">{c.done} instalada(s)</Badge>
+        {c.blockedSecurity > 0 && (
+          <Badge tone="amber">{c.blockedSecurity} bloqueada(s) aguardando autorização</Badge>
+        )}
+        {c.blockedCatalog > 0 && <Badge tone="red">{c.blockedCatalog} bloqueada(s) no catálogo</Badge>}
+        {c.failed > 0 && <Badge tone="red">{c.failed} falha(s)</Badge>}
+        {skipped > 0 && <Badge tone="gray">{skipped} pulada(s)</Badge>}
+        {c.cancelled > 0 && <Badge tone="gray">{c.cancelled} cancelada(s)</Badge>}
+      </div>
+
+      {running && recent.length > 0 && (
+        <ul className="mt-3 space-y-1.5">
+          {recent.map((item) => {
+            const label = categoryItemLabel(item);
+            return (
+              <li key={item.id} className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px]">
+                <span className="mono min-w-0 flex-1 truncate font-semibold">{item.skillName}</span>
+                <Badge tone={label.tone}>{label.text}</Badge>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {!running && (
+        <p className="mt-3 text-[13px] leading-relaxed text-[var(--text)]/85">
+          Resultado: <strong>{c.done} instalada(s)</strong>
+          {c.blockedSecurity > 0 && (
+            <>
+              , <strong>{c.blockedSecurity} bloqueada(s) na verificação de segurança</strong>{" "}
+              aguardando a sua autorização (botão “Autorizar e instalar” no card de cada uma ou
+              na lista abaixo)
+            </>
+          )}
+          {c.failed > 0 && <>, <strong>{c.failed} falha(s)</strong></>}
+          {c.blockedCatalog > 0 && <>, {c.blockedCatalog} pulada(s) por bloqueio do catálogo</>}
+          {skipped > 0 && <>, {skipped} pulada(s) (já instaladas ou ocultas)</>}
+          {c.cancelled > 0 && <>, {c.cancelled} cancelada(s) antes de começar</>}.
+        </p>
+      )}
+
+      {problems.length > 0 && (
+        <ul className="mt-2.5 max-h-56 space-y-2 overflow-y-auto pr-1">
+          {problems.map((item) => {
+            const label = categoryItemLabel(item);
+            return (
+              <li key={item.id} className="rounded-lg bg-white/5 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px]">
+                  <span className="mono font-semibold">{item.skillName}</span>
+                  <Badge tone={label.tone}>{label.text}</Badge>
+                  {item.jobAuthorizedAt && (
+                    <span className="font-semibold text-amber-300">
+                      Autorizada em {formatDateTime(item.jobAuthorizedAt)}
+                    </span>
+                  )}
+                </div>
+                {item.note && (
+                  <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">{item.note}</p>
+                )}
+                {item.canAuthorize && item.jobId != null && (
+                  <div className="mt-2">
+                    <AuthorizeInstallButton
+                      skillName={item.skillName}
+                      authorizing={authorizing}
+                      onAuthorize={() => onAuthorize(item.jobId!, item.skillName)}
+                    />
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {running && (
+        <p className="mt-2.5 text-[12px] leading-relaxed text-[var(--dim)]">
+          A fila anda sozinha, uma skill por vez, em lotes — pode navegar ou fechar e voltar:
+          o andamento fica salvo. Cancelar para a fila; o lote já em andamento termina e o
+          resultado dele continua valendo.
+        </p>
       )}
     </div>
   );
@@ -571,6 +792,11 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Map<number, CatalogItem>>(new Map());
   const [detailId, setDetailId] = useState<number | null>(null);
+  const [confirmCategory, setConfirmCategory] = useState<{
+    category: string;
+    installable: number;
+  } | null>(null);
+  const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -610,9 +836,22 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
     queryFn: () => api.listJobs({ limit: 30 }),
     refetchInterval: false,
   });
-  const hasActiveJobs = (jobs.data?.jobs ?? []).some(
-    (j) => j.status === "queued" || j.status === "installing",
-  );
+  // Fila de instalação por categoria: vive no banco, então esta consulta é
+  // o que reconstrói o painel depois de recarregar a página. Polling de 4s
+  // só enquanto a run está rodando.
+  const categoryRunQuery = useQuery({
+    queryKey: ["category-install"],
+    queryFn: () => api.getCategoryInstall({}),
+    refetchInterval: (query) =>
+      query.state.data?.run?.status === "running" ? 4000 : false,
+  });
+  const categoryRun = categoryRunQuery.data?.run ?? null;
+  const categoryRunActive = categoryRun?.status === "running";
+  const hasActiveJobs =
+    categoryRunActive ||
+    (jobs.data?.jobs ?? []).some(
+      (j) => j.status === "queued" || j.status === "installing",
+    );
 
   const catalog = useQuery({
     queryKey: ["catalog", { search, category, filter, sort, page }],
@@ -648,6 +887,73 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
     },
     onError: (err) => showNotice(`Não foi possível pedir a instalação: ${err.message}`),
   });
+
+  const authorizeMutation = useMutation({
+    mutationFn: async (args: { jobId: number; name: string }) =>
+      await api.authorizeInstall({ jobId: args.jobId }),
+    onSuccess: (res) => {
+      showNotice(
+        res.taskStarted
+          ? `Autorização de ${res.skillName} registrada em ${formatDateTime(res.authorizedAt)}. A nova tentativa começou agora, com revisão do conteúdo no upstream — acompanhe cada etapa na barra de progresso no topo. Se o conteúdo for inseguro de verdade, ela volta a ficar bloqueada, com o motivo.`
+          : `Autorização de ${res.skillName} registrada em ${formatDateTime(res.authorizedAt)}, mas a nova tentativa não começou agora — toque em Instalar para tentar de novo.`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["skill-detail"] });
+    },
+    onError: (err) => showNotice(`Não foi possível autorizar: ${err.message}`),
+  });
+
+  const startCategoryMutation = useMutation({
+    mutationFn: async (cat: string) => await api.startCategoryInstall({ category: cat }),
+    onSuccess: (res) => {
+      setConfirmCategory(null);
+      setDismissedRunId(null);
+      showNotice(
+        `Instalação da categoria ${categoryLabel(res.run.category)} começou agora: ${res.run.counts.pending + res.run.counts.active} skill(s) na fila, uma por vez — acompanhe o progresso e o estado de cada skill no painel da categoria. Já instaladas, ocultas e bloqueadas do catálogo foram puladas e aparecem no resumo.`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["category-install"] });
+      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    },
+    onError: (err) => {
+      setConfirmCategory(null);
+      showNotice(`Não foi possível começar a instalação da categoria: ${err.message}`);
+    },
+  });
+
+  const cancelCategoryMutation = useMutation({
+    mutationFn: async (runId: number) => await api.cancelCategoryInstall({ runId }),
+    onSuccess: (res) => {
+      showNotice(
+        `Instalação da categoria ${categoryLabel(res.run.category)} cancelada. O que já foi instalado continua instalado; o resumo final está no painel da categoria.`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["category-install"] });
+      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    },
+    onError: (err) => showNotice(`Não foi possível cancelar: ${err.message}`),
+  });
+
+  // Quando a fila da categoria fecha um item, os selos do catálogo mudam:
+  // enquanto ela roda, o polling do catálogo (hasActiveJobs) cobre isso;
+  // ao terminar, uma invalidação final garante a grade atualizada.
+  const runStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const status = categoryRun?.status ?? null;
+    if (runStatusRef.current === "running" && status !== "running" && status != null) {
+      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    }
+    runStatusRef.current = status;
+  }, [categoryRun?.status, queryClient]);
 
   const hiddenMutation = useMutation({
     mutationFn: async (args: { id: number; hidden: boolean; name: string }) =>
@@ -736,24 +1042,65 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
             </p>
           </div>
         ) : (
-          (categories.data?.categories ?? []).map((c: CategoryRow) => (
-            <button
-              key={c.category}
-              type="button"
-              title={categoryLabel(c.category)}
-              className={sidebarBtn(category === c.category)}
-              onClick={() => {
-                setCategory(c.category);
-                setPage(1);
-              }}
-            >
-              <Icon d={I.folder} size={14} />
-              <span className="flex-1 truncate">{categoryLabel(c.category)}</span>
-              <span className={`text-[11.5px] ${category === c.category ? "text-white/85" : "text-[var(--dim)]"}`}>
-                {nf.format(c.total)}
-              </span>
-            </button>
-          ))
+          (categories.data?.categories ?? []).map((c: CategoryRow) => {
+            const isActive = category === c.category;
+            const installDisabled =
+              categoryRunActive || c.installable === 0 || startCategoryMutation.isPending;
+            return (
+              <div
+                key={c.category}
+                className={`flex items-center gap-0.5 rounded-lg pr-1 ${
+                  isActive ? "bg-[var(--accent)]" : "hover:bg-white/8"
+                }`}
+              >
+                <button
+                  type="button"
+                  title={categoryLabel(c.category)}
+                  className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-[7px] text-left text-[13px] transition ${
+                    isActive ? "font-semibold text-white" : "text-[var(--text)]/85"
+                  }`}
+                  onClick={() => {
+                    setCategory(c.category);
+                    setPage(1);
+                  }}
+                >
+                  <Icon d={I.folder} size={14} />
+                  <span className="flex-1 truncate">{categoryLabel(c.category)}</span>
+                  <span className={`text-[11.5px] ${isActive ? "text-white/85" : "text-[var(--dim)]"}`}>
+                    {nf.format(c.total)}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={installDisabled}
+                  onClick={() =>
+                    setConfirmCategory({ category: c.category, installable: c.installable })
+                  }
+                  aria-label={
+                    categoryRunActive
+                      ? `Instalar todas as skills da categoria ${categoryLabel(c.category)} — indisponível enquanto outra categoria está instalando`
+                      : c.installable === 0
+                        ? `Instalar todas as skills da categoria ${categoryLabel(c.category)} — nenhuma pendente`
+                        : `Instalar todas as ${c.installable} skills pendentes da categoria ${categoryLabel(c.category)}`
+                  }
+                  title={
+                    categoryRunActive
+                      ? "Outra categoria está instalando agora"
+                      : c.installable === 0
+                        ? "Nada pendente nesta categoria"
+                        : `Instalar todas desta categoria (${c.installable} pendentes)`
+                  }
+                  className={`flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded-lg transition disabled:opacity-35 ${
+                    isActive
+                      ? "text-white hover:bg-white/20"
+                      : "text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)]"
+                  }`}
+                >
+                  <Icon d={I.download} size={14} />
+                </button>
+              </div>
+            );
+          })
         )}
       </aside>
 
@@ -855,6 +1202,18 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
           </div>
         )}
 
+        {/* Painel da instalação por categoria (fila persistida no banco) */}
+        {categoryRun && categoryRun.id !== dismissedRunId && (
+          <CategoryRunPanel
+            run={categoryRun}
+            cancelling={cancelCategoryMutation.isPending}
+            onCancel={() => cancelCategoryMutation.mutate(categoryRun.id)}
+            authorizing={authorizeMutation.isPending}
+            onAuthorize={(jobId, name) => authorizeMutation.mutate({ jobId, name })}
+            onDismiss={() => setDismissedRunId(categoryRun.id)}
+          />
+        )}
+
         {/* Trabalhos de instalação e desinstalação */}
         {recentJobs.length > 0 && (
           <details className="glass mt-3 rounded-2xl px-4 py-3" open={activeJobs.length > 0}>
@@ -893,6 +1252,22 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
                     </span>
                   )}
                   {j.note && <span className="w-full text-[12.5px] text-[var(--dim)]">{j.note}</span>}
+                  {j.authorizedAt && (
+                    <span className="w-full">
+                      <AuthorizedNote authorizedAt={j.authorizedAt} />
+                    </span>
+                  )}
+                  {j.canAuthorize && (
+                    <span className="w-full pt-0.5">
+                      <AuthorizeInstallButton
+                        skillName={j.skillName}
+                        authorizing={authorizeMutation.isPending}
+                        onAuthorize={() =>
+                          authorizeMutation.mutate({ jobId: j.id, name: j.skillName })
+                        }
+                      />
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>
@@ -900,12 +1275,36 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
         )}
 
         {/* Contagem + grade */}
-        <div className="mt-4 flex items-baseline justify-between gap-3 px-1">
-          <p className="text-[13.5px] text-[var(--dim)]" role="status">
+        <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 px-1">
+          <p className="flex-1 text-[13.5px] text-[var(--dim)]" role="status">
             {catalog.data
               ? `${nf.format(catalog.data.total)} skills · página ${catalog.data.page} de ${nf.format(catalog.data.totalPages)}`
               : "Carregando o catálogo…"}
           </p>
+          {category &&
+            (() => {
+              const installable =
+                (categories.data?.categories ?? []).find((c) => c.category === category)
+                  ?.installable ?? 0;
+              return (
+                <button
+                  type="button"
+                  disabled={
+                    categoryRunActive || installable === 0 || startCategoryMutation.isPending
+                  }
+                  onClick={() => setConfirmCategory({ category, installable })}
+                  aria-label={`Instalar todas as skills pendentes da categoria ${categoryLabel(category)}`}
+                  className="flex min-h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-3.5 text-[13px] font-bold text-white transition hover:brightness-110 disabled:opacity-40"
+                >
+                  <Icon d={I.download} size={15} />
+                  {categoryRunActive
+                    ? "Outra categoria instalando…"
+                    : installable === 0
+                      ? "Categoria sem pendências"
+                      : `Instalar todas desta categoria (${nf.format(installable)})`}
+                </button>
+              );
+            })()}
           {selected.size > 0 && (
             <button
               type="button"
@@ -950,6 +1349,12 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
                 onToggleSelect={() => toggleSelect(item)}
                 onInstall={() => installMutation.mutate([item.id])}
                 installing={installMutation.isPending}
+                onAuthorize={() => {
+                  if (item.jobId != null) {
+                    authorizeMutation.mutate({ jobId: item.jobId, name: item.name });
+                  }
+                }}
+                authorizing={authorizeMutation.isPending}
                 onToggleHidden={() =>
                   hiddenMutation.mutate({ id: item.id, hidden: !item.hidden, name: item.name })
                 }
@@ -1009,12 +1414,64 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
         </div>
       )}
 
+      {/* Confirmação — instalar todas as skills de uma categoria */}
+      {confirmCategory && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Confirmar instalação de todas as skills da categoria ${categoryLabel(confirmCategory.category)}`}
+          onClick={() => setConfirmCategory(null)}
+        >
+          <div
+            className="glass-strong max-h-[85vh] w-full max-w-md overflow-y-auto rounded-t-3xl p-5 sm:rounded-3xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="text-[17px] font-bold">
+              Instalar todas as skills de {categoryLabel(confirmCategory.category)}?
+            </h2>
+            <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--dim)]">
+              São <strong className="text-[var(--text)]">{nf.format(confirmCategory.installable)}</strong>{" "}
+              skills ainda não instaladas nesta categoria. A instalação começa neste clique e
+              roda uma por uma, em lotes, pelo mesmo caminho do botão Instalar de cada card —
+              com progresso real no painel da categoria e estado por skill.
+            </p>
+            <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--dim)]">
+              Já instaladas, ocultas e bloqueadas do catálogo são puladas e aparecem no resumo
+              final, com o motivo. As que travarem na verificação de segurança ficam bloqueadas
+              aguardando a sua autorização — nada é instalado à força. Dá para cancelar a fila
+              a qualquer momento no painel.
+            </p>
+            <div className="mt-5 flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmCategory(null)}
+                className="min-h-11 flex-1 rounded-xl bg-white/10 text-[14px] font-bold"
+              >
+                Agora não
+              </button>
+              <button
+                type="button"
+                disabled={startCategoryMutation.isPending}
+                onClick={() => startCategoryMutation.mutate(confirmCategory.category)}
+                className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] text-[14px] font-bold text-white disabled:opacity-50"
+              >
+                <Icon d={I.download} size={15} />
+                {startCategoryMutation.isPending ? "Começando…" : "Instalar todas"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {detailId != null && (
         <SkillDetailModal
           id={detailId}
           onClose={() => setDetailId(null)}
           onInstall={(id) => installMutation.mutate([id])}
           installing={installMutation.isPending}
+          onAuthorize={(jobId, name) => authorizeMutation.mutate({ jobId, name })}
+          authorizing={authorizeMutation.isPending}
           onToggleHidden={(item) =>
             hiddenMutation.mutate({ id: item.id, hidden: !item.hidden, name: item.name })
           }
@@ -1036,6 +1493,8 @@ function CatalogCard({
   onToggleSelect,
   onInstall,
   installing,
+  onAuthorize,
+  authorizing,
   onToggleHidden,
   hiding,
   onOpen,
@@ -1045,6 +1504,8 @@ function CatalogCard({
   onToggleSelect: () => void;
   onInstall: () => void;
   installing: boolean;
+  onAuthorize: () => void;
+  authorizing: boolean;
   onToggleHidden: () => void;
   hiding: boolean;
   onOpen: () => void;
@@ -1100,6 +1561,9 @@ function CatalogCard({
         )}
         {item.jobStatus === "blocked" && <Badge tone="red">Bloqueada</Badge>}
         {item.jobStatus === "failed" && <Badge tone="red">Instalação falhou</Badge>}
+        {item.jobAuthorizedAt && (
+          <Badge tone="amber">Autorizada em {formatDateTime(item.jobAuthorizedAt)}</Badge>
+        )}
         {item.missingDeps.length > 0 && (
           <Badge tone="amber">Faltam dependências: {item.missingDeps.join(", ")}</Badge>
         )}
@@ -1130,6 +1594,18 @@ function CatalogCard({
           {item.jobNote}
         </p>
       )}
+      {!blocked && item.jobAuthorizedAt && (
+        <div className="mt-2.5">
+          <AuthorizedNote authorizedAt={item.jobAuthorizedAt} />
+        </div>
+      )}
+      {!blocked && item.canAuthorize && (
+        <p className="mt-2 text-[12px] leading-relaxed text-[var(--dim)]">
+          Travou na verificação de segurança do sistema. Se você autorizar aqui, a autorização
+          fica registrada e a instalação tenta de novo na hora, com revisão do conteúdo — se for
+          inseguro de verdade, continua bloqueada, com o motivo.
+        </p>
+      )}
 
       <div className="mt-3.5 flex items-stretch gap-2">
         <div className="min-w-0 flex-1">
@@ -1149,6 +1625,13 @@ function CatalogCard({
               ? "Aguardando instalação…"
               : `Instalando${item.jobStep ? ` — ${item.jobStep}` : ""}${item.jobProgress != null ? ` · ${item.jobProgress}%` : "…"}`}
           </p>
+        ) : item.canAuthorize ? (
+          <AuthorizeInstallButton
+            skillName={item.name}
+            onAuthorize={onAuthorize}
+            authorizing={authorizing}
+            full
+          />
         ) : (
           <button
             type="button"
@@ -1185,6 +1668,8 @@ function SkillDetailModal({
   onClose,
   onInstall,
   installing,
+  onAuthorize,
+  authorizing,
   onToggleHidden,
   hiding,
   onGoInstalled,
@@ -1193,6 +1678,8 @@ function SkillDetailModal({
   onClose: () => void;
   onInstall: (id: number) => void;
   installing: boolean;
+  onAuthorize: (jobId: number, name: string) => void;
+  authorizing: boolean;
   onToggleHidden: (item: CatalogItem) => void;
   hiding: boolean;
   onGoInstalled: () => void;
@@ -1250,6 +1737,9 @@ function SkillDetailModal({
               )}
               {item.jobStatus === "blocked" && <Badge tone="red">Bloqueada</Badge>}
               {item.jobStatus === "failed" && <Badge tone="red">Instalação falhou</Badge>}
+              {item.jobAuthorizedAt && (
+                <Badge tone="amber">Autorizada em {formatDateTime(item.jobAuthorizedAt)}</Badge>
+              )}
             </div>
 
             <p className="mt-4 text-[14.5px] leading-relaxed text-[var(--text)]/90">
@@ -1286,7 +1776,9 @@ function SkillDetailModal({
                         ? item.jobStatus === "installing"
                           ? `Instalando agora${item.jobStep ? ` — etapa: ${item.jobStep}` : ""}${item.jobProgress != null ? ` (${item.jobProgress}%)` : ""}`
                           : "Aguardando instalação"
-                        : "Não instalada"}
+                        : item.jobStatus === "blocked"
+                          ? "Última tentativa bloqueada — veja o resultado abaixo"
+                          : "Não instalada"}
                 </dd>
               </div>
               {item.neededBy && (
@@ -1321,6 +1813,11 @@ function SkillDetailModal({
                 <strong>Resultado da última tentativa:</strong> {item.jobNote}
               </p>
             )}
+            {item.jobAuthorizedAt && (
+              <div className="mt-3">
+                <AuthorizedNote authorizedAt={item.jobAuthorizedAt} />
+              </div>
+            )}
 
             <div className="mt-5">
               {item.installed ? (
@@ -1344,6 +1841,25 @@ function SkillDetailModal({
                     ? "Instalando agora — acompanhe as etapas na barra de progresso no topo."
                     : "Aguardando instalação — começa em instantes, sem precisar de aprovação."}
                 </p>
+              ) : item.canAuthorize && item.jobId != null ? (
+                <div>
+                  <AuthorizeInstallButton
+                    skillName={item.name}
+                    authorizing={authorizing}
+                    full
+                    onAuthorize={() => {
+                      onAuthorize(item.jobId!, item.name);
+                      onClose();
+                    }}
+                  />
+                  <p className="mt-2.5 text-center text-[12px] leading-relaxed text-[var(--dim)]">
+                    A instalação desta skill travou na verificação de segurança do sistema
+                    (risco de execução). Autorizar aqui registra a sua autorização e dispara a
+                    nova tentativa na hora, com revisão do conteúdo no upstream: se passar,
+                    instala; se o conteúdo for inseguro de verdade, continua bloqueada, com o
+                    motivo.
+                  </p>
+                </div>
               ) : (
                 <button
                   type="button"
@@ -1611,40 +2127,6 @@ function InstalledPage() {
     onError: (err) => showNotice(`Não foi possível pedir a desinstalação: ${err.message}`),
   });
 
-  const detectStatusInstalled = useQuery({
-    queryKey: ["detectStatus"],
-    queryFn: () => api.getDetectStatus({}),
-    staleTime: 5_000,
-    refetchInterval: (query) =>
-      query.state.data?.scan?.status === "scanning" ? 3000 : false,
-  });
-  const detectMutationInstalled = useMutation({
-    mutationFn: async () => await api.detectInstalled({}),
-    onSuccess: (res) => {
-      if (res.alreadyScanning) {
-        showNotice("Detecção já em andamento — a lista atualiza sozinha quando terminar.");
-      } else if (res.taskStarted) {
-        showNotice("Detectando suas skills instaladas neste perfil… a lista atualiza sozinha.");
-      } else {
-        showNotice("Não foi possível iniciar a detecção agora — toque de novo em Detectar instaladas.");
-      }
-      void queryClient.invalidateQueries({ queryKey: ["detectStatus"] });
-    },
-    onError: (err) => showNotice(`Não foi possível detectar as instaladas: ${err.message}`),
-  });
-  const notifiedScanRef = useRef<number | null>(null);
-  useEffect(() => {
-    const scan = detectStatusInstalled.data?.scan;
-    if (!scan || scan.status !== "done" || notifiedScanRef.current === scan.id) return;
-    notifiedScanRef.current = scan.id;
-    showNotice(
-      `Detecção pronta: ${scan.found} pasta(s) encontrada(s), ${scan.added} nova(s) na lista de Instaladas.`,
-    );
-    void queryClient.invalidateQueries({ queryKey: ["installed"] });
-    void queryClient.invalidateQueries({ queryKey: ["overview"] });
-    void queryClient.invalidateQueries({ queryKey: ["catalog"] });
-  }, [detectStatusInstalled.data?.scan]);
-
   const items = installed.data?.items ?? [];
 
   const toggleSelect = (folder: string) => {
@@ -1728,16 +2210,6 @@ function InstalledPage() {
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={() => detectMutationInstalled.mutate()}
-              disabled={detectMutationInstalled.isPending || detectStatusInstalled.data?.scan?.status === "scanning"}
-              className="min-h-9 rounded-full bg-white/7 px-3 text-[12.5px] font-semibold text-[var(--text)] transition hover:bg-white/12 disabled:opacity-50"
-            >
-              {detectStatusInstalled.data?.scan?.status === "scanning"
-                ? "Detectando…"
-                : "Detectar instaladas"}
-            </button>
             {selected.size > 0 && (
               <span className="ml-auto flex items-center gap-3">
                 <span className="text-[13px] text-[var(--dim)]">{selected.size} selecionada(s)</span>

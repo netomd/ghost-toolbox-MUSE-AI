@@ -29,17 +29,29 @@ as instaladas — tudo numa tela só, estilo Finder do Mac.**
 │  ☆ Recomend. │  │ [Já instalada│  │ [Já instalada│  │ [Já instalada│     │
 │  ⚠ Bloqueadas│  │  ✓ Instalar  │  │  ✓ Instalar  │  │  ✓ Instalar  │     │
 │              │  └──────────────┘  └──────────────┘  └──────────────┘     │
-│  CATEGORIAS  │                                                           │
+│  CATEGORIAS  │  [ Instalar todas desta categoria (12 pendentes) ]        │
 │  📁 Geral    │  Cada card: nome, categoria, origem, descrição e selo.    │
 │  📁 Design   │  Clique em Instalar e a skill instala de verdade.         │
-│  📁 Dados    │                                                           │
+│  📁 Dados    │  Travou na verificação? Autorize no próprio card.          │
 └──────────────┴───────────────────────────────────────────────────────────┘
 ```
 
 | Página | O que você vê | O que você faz |
 |---|---|---|
-| **① Instalar** | Catálogo com 3.461 skills, busca, filtros e contadores por categoria | Instala por card ou em lote, oculta o que não quer ver |
-| **② Instaladas** | Só as skills que existem **no seu perfil**, com modo Automática / Manual | Troca o modo, desinstala, detecta instaladas de novo |
+| **① Instalar** | Catálogo com 3.461 skills, busca, filtros e contadores por categoria | Instala por card, em lote ou a categoria inteira; oculta o que não quer ver |
+| **② Instaladas** | Só as skills que existem **no seu perfil**, com modo Automática / Manual | Troca o modo, desinstala (paginada, 48 por página) |
+
+---
+
+## ✨ O que tem nesta versão (v6)
+
+| Função | Como funciona |
+|---|---|
+| **🔓 Autorizar e instalar** | Se a instalação travar na verificação de segurança do sistema (risco de execução), o card ganha o botão **Autorizar e instalar**. Ao clicar, sua autorização fica gravada (skill, data e hora) e uma nova tentativa começa na hora, com revisão do conteúdo no upstream. Se passar, instala com o progresso real de sempre; se o conteúdo for inseguro de verdade, volta a ficar bloqueada com o motivo. Depois aparece o selo **Autorizada em \<data\>**. |
+| **📦 Instalar todas desta categoria** | Um botão por categoria instala todas as skills pendentes dela, numa fila que sobrevive a recarregar a página: barra de progresso, resumo no fim (quantas instalaram, quantas pularam e por quê) e uma categoria por vez. Já instaladas, ocultas e bloqueadas de catálogo são puladas com o motivo gravado. |
+| **📄 Instaladas paginada** | A página Instaladas carrega 48 por vez (antes eram todas de uma vez). |
+| **🌐 Tradução em segundo plano** | As listas respondem na hora com o banco; a tradução pt-BR dos itens visíveis acontece em segundo plano e fica salva. Nada trava a abertura do app esperando tradução. |
+| **⚡ Abertura rápida** | 24 cards por página, trechos curtos nas grades (a descrição completa só abre no detalhe) e contadores de categoria em cache. |
 
 ---
 
@@ -49,14 +61,18 @@ as instaladas — tudo numa tela só, estilo Finder do Mac.**
 flowchart LR
     A[📦 Catálogo Awesome<br/>3.461 skills] --> B[🔍 Você escolhe<br/>por categoria ou busca]
     B --> C[⬇️ Instalar<br/>baixa do upstream<br/>e copia a skill]
-    C --> D[✅ Já instalada<br/>selo verde no card]
-    D --> E[⚙️ Instaladas<br/>Automática ou Manual]
-    F[🔎 Detectar instaladas] --> E
+    C --> D{⚠️ Travou na<br/>verificação?}
+    D -->|Sim| F[🔓 Autorizar e instalar<br/>no próprio card]
+    F --> C
+    D -->|Não| E[✅ Já instalada<br/>selo verde no card]
+    E --> G[⚙️ Instaladas<br/>Automática ou Manual]
+    B --> H[📦 Instalar todas<br/>desta categoria]
+    H --> C
 ```
 
-**Na primeira abertura em um Muse/perfil novo, o app detecta sozinho o que
-já está instalado naquele perfil** — uma varredura só de leitura nas pastas
-de skills. Nada do perfil de quem compartilhou vem junto.
+**Você começa do zero:** este repositório não traz nenhuma lista de
+instaladas. Na primeira abertura, o catálogo importa as 3.461 skills e a
+lista de instaladas está vazia — você instala as suas.
 
 | Modo | Significado |
 |---|---|
@@ -67,6 +83,19 @@ Modo inicial: **Manual** para todas, exceto as camadas always-on do
 `skill_router` (`apple_design`, `character_sheet_lock`,
 `conversation_size_guard`, `max_capacity`, `skill_router`), que começam
 como **Automáticas** quando existem naquele perfil.
+
+---
+
+## ⚠️ Por que o Muse avisa ao instalar o app?
+
+Ao abrir um app vindo de fora, o Muse avisa que ele pode executar tarefas
+e escrever arquivos. No caso do Ghost Toolbox, isso é o próprio trabalho
+dele: o botão **Instalar** dispara uma tarefa do agente que baixa a skill
+do upstream público original e copia para **só um lugar**,
+`~/workspace/custom-skills/`. O app não lê nem escreve nenhuma outra pasta
+sua, não acessa suas contas e não envia nada para lugar nenhum. A
+verificação de segurança do sistema continua ligada dentro do app: conteúdo
+inseguro de verdade segue bloqueado, mesmo com a sua autorização.
 
 ---
 
@@ -81,6 +110,7 @@ Este repositório **não contém dados de quem compartilhou o app**:
 - ✅ Catálogo com as 3.461 skills, todas com `installed: false`
 - ✅ Lista de instaladas vazia
 - ❌ Sem `app.db`, sem jobs, sem modos, sem skills ocultas, sem traduções salvas
+- ❌ Sem autorizações registradas (a tabela de autorização começa vazia)
 
 ## 🧑‍💻 Como usar
 
@@ -89,7 +119,7 @@ Muse — não é um programa que abre com duplo clique fora do Muse.
 
 1. No Muse, crie um novo Space/app com estes arquivos (mesma estrutura de pastas).
 2. Rode o build do Space. Na primeira abertura, o `seedCatalog` importa o
-   catálogo e a detecção preenche a lista de instaladas daquele perfil.
+   catálogo e deixa a lista de instaladas vazia.
 3. O botão **Instalar** depende do ambiente Muse: ele dispara uma tarefa do
    agente que baixa a skill do upstream original e copia para
    `~/workspace/custom-skills/`. Fora do Muse, essa parte precisa ser adaptada.
@@ -100,7 +130,7 @@ Muse — não é um programa que abre com duplo clique fora do Muse.
 ghost-toolbox-awesome-skills/
   client/        React (App.tsx, api.ts, theme.css)
   server/src/    actions.ts, schema.ts, data/seed-data.ts (catálogo limpo)
-  drizzle/       migrations 0001–0007
+  drizzle/       migrations 0001–0008 (0007 autorização, 0008 fila de categoria)
   space.json     slug: ghost-toolbox-awesome-skills
   package.json / bun.lock / bunfig.toml
 ```

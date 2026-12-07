@@ -47,8 +47,15 @@
     {
       "idx": 6,
       "version": "6",
-      "when": 1796634000000,
-      "tag": "0007_add_detect_scans",
+      "when": 1796660698666,
+      "tag": "0007_add_authorization_to_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796661225110,
+      "tag": "0008_add_category_install_runs",
       "breakpoints": true
     }
   ]
