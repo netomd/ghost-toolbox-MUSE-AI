@@ -1,0 +1,146 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0a0c11;
+  --surface: rgba(255, 255, 255, 0.06);
+  --text: #eef2f7;
+  --dim: #9aa7b8;
+  --border: rgba(255, 255, 255, 0.1);
+  --accent: #4da3ff;
+  --radius: 14px;
+  --space-surface: var(--surface);
+  --space-surface-alt: rgba(255, 255, 255, 0.09);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+  --green: #34c759;
+  --amber: #ffb340;
+  --red: #ff5f57;
+}
+
+html,
+body {
+  background:
+    radial-gradient(1100px 500px at 85% -10%, rgba(77, 163, 255, 0.16), transparent 60%),
+    radial-gradient(900px 480px at -10% 110%, rgba(52, 199, 89, 0.1), transparent 55%),
+    var(--bg);
+  color: var(--text);
+  min-height: 100%;
+}
+
+.glass {
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+}
+
+.glass-strong {
+  background: rgba(22, 26, 34, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(26px) saturate(1.5);
+  -webkit-backdrop-filter: blur(26px) saturate(1.5);
+}
+
+.mono {
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* Barra de progresso de instalação (topo da tela) */
+@keyframes progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+.progress-track {
+  position: relative;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.progress-fill {
+  position: relative;
+  overflow: hidden;
+  transition: width 700ms ease;
+}
+
+.progress-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.45),
+    transparent
+  );
+  animation: progress-shimmer 1.4s ease-in-out infinite;
+}
+
+/* Barra indeterminada: trabalho aguardando início, SEM porcentagem.
+   Um segmento curto que desliza — nunca a barra cheia, para não ser
+   confundida com progresso concluído. */
+@keyframes progress-indeterminate-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
+.progress-indeterminate {
+  width: 32%;
+  animation: progress-indeterminate-slide 1.3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-fill {
+    transition: none;
+  }
+  .progress-fill::after {
+    animation: none;
+  }
+  .progress-indeterminate {
+    animation: none;
+  }
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button,
+  [role="button"],
+  select,
+  summary,
+  input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}

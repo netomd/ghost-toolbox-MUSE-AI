@@ -1,0 +1,27 @@
+# Dependências e build
+node_modules/
+client/dist/
+client/dist-cvm/
+server/dist/
+.space-build/
+.space-build-cvm/
+.bun-cache/
+*.tsbuildinfo
+client/.tsbuildinfo.client
+server/.tsbuildinfo.server
+
+# Dados do app — nunca vão para o GitHub
+app.db
+app.db-shm
+app.db-wal
+*.db
+*.db-shm
+*.db-wal
+
+# Auditoria e previews locais
+audits/
+space_data/
+.harness/
+
+# Sistema
+.DS_Store

@@ -1,0 +1,1 @@
+ALTER TABLE catalog_skills ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;

@@ -1,0 +1,9 @@
+{
+  "description": "A skill installer app for browsing, installing and uninstalling Muse skills from the Awesome Muse catalog, styled like the Mac Finder.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [],
+  "name": "Ghost Toolbox — Awesome Skills",
+  "platformVersion": 31,
+  "runtime": "typescript",
+  "slug": "ghost-toolbox-awesome-skills"
+}
