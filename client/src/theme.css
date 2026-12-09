@@ -24,12 +24,15 @@
 
 :root {
   color-scheme: dark;
-  --bg: #0a0c11;
+  /* Paleta (pedido do dono, 2026-12-08): grafite escuro de base, violeta
+     elétrico como acento principal, verde SÓ para instalada/concluída. */
+  --bg: #131318;
   --surface: rgba(255, 255, 255, 0.06);
-  --text: #eef2f7;
-  --dim: #9aa7b8;
+  --text: #f2f1f7;
+  --dim: #a3a0b0;
   --border: rgba(255, 255, 255, 0.1);
-  --accent: #4da3ff;
+  --accent: #8b5cf6;
+  --on-accent: #ffffff;
   --radius: 14px;
   --space-surface: var(--surface);
   --space-surface-alt: rgba(255, 255, 255, 0.09);
@@ -44,8 +47,8 @@
 html,
 body {
   background:
-    radial-gradient(1100px 500px at 85% -10%, rgba(77, 163, 255, 0.16), transparent 60%),
-    radial-gradient(900px 480px at -10% 110%, rgba(52, 199, 89, 0.1), transparent 55%),
+    radial-gradient(1100px 500px at 85% -10%, rgba(139, 92, 246, 0.17), transparent 60%),
+    radial-gradient(900px 480px at -10% 110%, rgba(139, 92, 246, 0.08), transparent 55%),
     var(--bg);
   color: var(--text);
   min-height: 100%;
@@ -59,7 +62,7 @@ body {
 }
 
 .glass-strong {
-  background: rgba(22, 26, 34, 0.82);
+  background: rgba(26, 26, 33, 0.85);
   border: 1px solid rgba(255, 255, 255, 0.12);
   backdrop-filter: blur(26px) saturate(1.5);
   -webkit-backdrop-filter: blur(26px) saturate(1.5);
@@ -142,5 +145,12 @@ body {
   summary,
   input:not([type="checkbox"], [type="radio"]) {
     min-height: 2rem;
+  }
+
+  /* Foco visível sempre (atalhos de teclado navegam entre os cards):
+     anel violeta em qualquer elemento focado pelo teclado. */
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 }

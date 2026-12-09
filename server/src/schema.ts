@@ -3,7 +3,8 @@
 // catalog_skills: as 3.461 entradas do catálogo Awesome Muse (snapshot do
 // commit 0101241a), importadas uma única vez pela ação seedCatalog.
 // installed_skills: as skills custom instaladas em ~/workspace/custom-skills/
-// pelo app, cada uma com o modo Automática/Manual persistido.
+// (snapshot inicial de 252) + as instaladas depois pelo app, cada uma com o
+// modo Automática/Manual persistido.
 // jobs: trabalhos de instalação/desinstalação com status, etapa e progresso
 // real — cada clique do usuário vira uma linha aqui e dispara na hora uma
 // tarefa de agente que faz o trabalho real e reporta cada etapa.

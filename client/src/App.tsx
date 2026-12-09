@@ -14,9 +14,9 @@ setFailureNoticeText(
 type CatalogItem = ApiResponse<typeof api, "listCatalog">["items"][number];
 type InstalledItem = ApiResponse<typeof api, "listInstalled">["items"][number];
 type JobItem = ApiResponse<typeof api, "listJobs">["jobs"][number];
+type InstallPanelData = ApiResponse<typeof api, "listInstallPanel">;
 type CategoryRow = ApiResponse<typeof api, "listCategories">["categories"][number];
 type CategoryRun = NonNullable<ApiResponse<typeof api, "getCategoryInstall">["run"]>;
-type CategoryRunItem = CategoryRun["items"][number];
 
 type CatalogFilter = "all" | "not_installed" | "installed" | "recommended" | "blocked" | "hidden";
 
@@ -149,6 +149,8 @@ const I = {
   x: "M6 6l12 12M18 6L6 18",
   chevL: "M14.5 5.5L8 12l6.5 6.5",
   chevR: "M9.5 5.5L16 12l-6.5 6.5",
+  chevD: "M5.5 9.5L12 16l6.5-6.5",
+  chevU: "M5.5 14.5L12 8l6.5-6.5",
   folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
   clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3.5 2",
@@ -176,8 +178,8 @@ function Badge({
 }) {
   const tones: Record<string, string> = {
     green: "bg-emerald-400/15 text-emerald-300 border-emerald-300/25",
-    blue: "bg-sky-400/15 text-sky-300 border-sky-300/25",
-    amber: "bg-amber-400/15 text-amber-300 border-amber-300/25",
+    blue: "bg-violet-400/15 text-violet-300 border-violet-300/25",
+    amber: "bg-violet-400/15 text-violet-300 border-violet-300/25",
     red: "bg-red-400/15 text-red-300 border-red-300/25",
     gray: "bg-white/8 text-[var(--dim)] border-white/12",
   };
@@ -234,7 +236,7 @@ function AuthorizeInstallButton({
       onClick={onAuthorize}
       disabled={authorizing}
       aria-label={`Autorizar e instalar ${skillName}`}
-      className={`flex min-h-10 items-center justify-center gap-2 rounded-xl bg-amber-400 px-3.5 text-[13.5px] font-bold text-black transition hover:brightness-110 disabled:opacity-50 ${
+      className={`flex min-h-10 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-3.5 text-[13.5px] font-bold text-[var(--on-accent)] transition hover:brightness-110 disabled:opacity-50 ${
         full ? "w-full" : ""
       }`}
     >
@@ -246,7 +248,7 @@ function AuthorizeInstallButton({
 
 function AuthorizedNote({ authorizedAt }: { authorizedAt: string }) {
   return (
-    <p className="flex items-center gap-1.5 text-[12.5px] font-semibold text-amber-300">
+    <p className="flex items-center gap-1.5 text-[12.5px] font-semibold text-violet-300">
       <Icon d={I.shield} size={14} />
       Autorizado em {formatDateTime(authorizedAt)} por você
     </p>
@@ -254,13 +256,73 @@ function AuthorizedNote({ authorizedAt }: { authorizedAt: string }) {
 }
 
 // ---------------------------------------------------------------------------
-// Barra de progresso no topo — visível enquanto há instalação/desinstalação
-// em andamento. Fina na borda superior da tela e, logo abaixo do cabeçalho,
-// uma faixa com cada trabalho e sua etapa. A porcentagem é REAL: vem das
-// etapas reportadas pela tarefa que instala (baixando, copiando,
-// conferindo, instalada 100%). Enquanto o trabalho ainda não começou, o
-// status é "aguardando instalação" SEM porcentagem nenhuma — nada de
-// número fixo ou estimado.
+// "O app está ocupado" — repetição automática (correção de 2026-12-08)
+//
+// Com centenas de instalações rodando, a chamada de autorizar pode ser
+// recusada pela plataforma ANTES de rodar, com a mensagem "The app is
+// busy right now. Please try again in a moment." — foi o que o dono viu
+// no print: o "Autorizar todas" falhou na tela e os botões individuais
+// ficaram presos em "Autorizando…", embora a ação no servidor funcione
+// (teste real do dono às 20:22: authorizeAll autorizou 27 de verdade).
+// A correção é no cliente: a chamada entra numa fila de tentativas com
+// espera crescente e aviso visível a cada nova tentativa, em vez de
+// falhar no primeiro "ocupado". Erro que não é "ocupado" não repete.
+// ---------------------------------------------------------------------------
+
+function isBusyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /busy|try again|ocupado|tente (de novo|novamente)/i.test(msg);
+}
+
+async function callWithBusyRetry<T>(
+  fn: () => Promise<T>,
+  onRetry?: (nextAttempt: number, totalAttempts: number) => void,
+): Promise<T> {
+  const delaysMs = [2500, 6000, 12000];
+  const totalAttempts = delaysMs.length + 1;
+  for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isBusyError(err) || attempt === totalAttempts) throw err;
+      onRetry?.(attempt + 1, totalAttempts);
+      await new Promise((resolve) =>
+        setTimeout(resolve, delaysMs[attempt - 1] ?? 0),
+      );
+    }
+  }
+  // Inalcançável na prática (o laço retorna ou lança), mas o tipo exige.
+  throw new Error("Não foi possível concluir a chamada.");
+}
+
+// ---------------------------------------------------------------------------
+// Painel de instalações ao vivo — aberto pelo botão-pílula "N instalando"
+// do cabeçalho. É o ÚNICO log do app (unificação pedida pelo dono em
+// 2026-12-08): os três lugares que mostravam os mesmos jobs — este
+// painel, a lista separada "Aguardando sua autorização", o painel da
+// categoria e a seção "Instalações e desinstalações" da página do
+// catálogo — viraram UM painel só, com UMA lista só lendo a mesma fonte
+// (listInstallPanel). Dentro dele: no topo, o resumo (instalando agora,
+// na fila, % geral) e a barra geral; o botão "Autorizar todas"; a linha
+// compacta da categoria em andamento; e UMA lista com abas — Todos /
+// Instalando / Na fila / Bloqueadas / Concluídas. A aba Bloqueadas É a
+// antiga seção "Aguardando sua autorização": nome, motivo e o botão
+// individual "Autorizar e instalar" de cada job. Fora deste painel não
+// existe outro log: nenhum job aparece em dois lugares.
+//
+// REGRA (pedidos do dono, 2026-12-08, reforçada às 19:59): a barra de
+// progresso do app é UMA só — a do progresso GERAL, aqui neste painel,
+// em violeta. A pílula do cabeçalho mostra só TEXTO (contagem e %);
+// nenhum outro lugar tem barra: por job, por card e na linha da
+// categoria o andamento é só texto (nome da skill, etapa — baixando /
+// copiando / conferindo / aguardando —, a porcentagem real reportada
+// e, para quem está na fila, a POSIÇÃO na fila, sem porcentagem
+// inventada). Os dados vêm da ação listInstallPanel: TODOS os jobs
+// ativos (um por skill), os últimos concluídos/bloqueados/falhos com o
+// motivo e a LISTA dos bloqueados aguardando autorização
+// (authorizable, pela regra única do servidor — authorizableCount é o
+// tamanho dessa lista e é exatamente o conjunto que o authorizeAll
+// autoriza, com a revisão de conteúdo mantida em cada tentativa).
 // ---------------------------------------------------------------------------
 
 function jobStepLabel(job: JobItem): string {
@@ -271,136 +333,385 @@ function jobStepLabel(job: JobItem): string {
   return job.status === "installing" ? "Removendo a pasta…" : "Aguardando remoção…";
 }
 
-function InstallProgressBar() {
-  const jobs = useQuery({
-    queryKey: ["jobs"],
-    queryFn: () => api.listJobs({ limit: 30 }),
-    refetchInterval: (query) => {
-      const active = (query.state.data?.jobs ?? []).some(
-        (j) => j.status === "queued" || j.status === "installing",
-      );
-      return active ? 4000 : 20000;
-    },
-  });
-  const active = (jobs.data?.jobs ?? []).filter(
-    (j) => j.status === "queued" || j.status === "installing",
+type PanelNotice = { text: string; tone: "ok" | "error" | "busy" };
+type PanelTab = "all" | "installing" | "queued" | "blocked" | "done";
+
+function InstallLivePanel({
+  data,
+  notice,
+  onClose,
+  onAuthorize,
+  authorizingIds,
+  authorizeJobNotes,
+  onAuthorizeAll,
+  authorizingAll,
+  categoryRun,
+  onCancelCategory,
+  cancellingCategory,
+  onDismissCategory,
+}: {
+  data: InstallPanelData;
+  notice: PanelNotice | null;
+  onClose: () => void;
+  onAuthorize: (jobId: number, name: string) => void;
+  authorizingIds: ReadonlySet<number>;
+  authorizeJobNotes: ReadonlyMap<number, { text: string; error: boolean }>;
+  onAuthorizeAll: () => void;
+  authorizingAll: boolean;
+  categoryRun: CategoryRun | null;
+  onCancelCategory: () => void;
+  cancellingCategory: boolean;
+  onDismissCategory: () => void;
+}) {
+  const [confirmAll, setConfirmAll] = useState(false);
+  const [tab, setTab] = useState<PanelTab>("all");
+
+  // A lista ÚNICA: ativos + aguardando autorização + recentes, fundidos
+  // num item por skill (a mesma chave da dedupe do servidor: tipo +
+  // nome). Prioridade de quem fica quando a skill aparece em mais de
+  // uma fonte: o job ativo, depois o bloqueado aguardando autorização,
+  // depois o recente — nenhum job aparece em dois lugares do painel.
+  const bySkill = new Map<string, JobItem>();
+  for (const j of data.active) bySkill.set(`${j.kind}:${j.skillName}`, j);
+  for (const j of data.authorizable) {
+    const k = `${j.kind}:${j.skillName}`;
+    if (!bySkill.has(k)) bySkill.set(k, j);
+  }
+  for (const j of data.finished) {
+    const k = `${j.kind}:${j.skillName}`;
+    if (!bySkill.has(k)) bySkill.set(k, j);
+  }
+  const allJobs = [...bySkill.values()];
+  const installing = allJobs.filter((j) => j.status === "installing");
+  const queued = allJobs.filter((j) => j.status === "queued");
+  const blocked = allJobs.filter(
+    (j) => j.status === "blocked" || j.status === "failed",
   );
-  if (active.length === 0) return null;
-  // Progresso geral só com os trabalhos que já têm porcentagem real.
-  const withProgress = active.filter((j) => j.progress != null);
-  const overall =
-    withProgress.length > 0
-      ? Math.round(
-          withProgress.reduce((sum, j) => sum + (j.progress ?? 0), 0) /
-            withProgress.length,
-        )
-      : null;
+  const doneJobs = allJobs.filter((j) => j.status === "done");
+  const visibleJobs =
+    tab === "installing"
+      ? installing
+      : tab === "queued"
+        ? queued
+        : tab === "blocked"
+          ? blocked
+          : tab === "done"
+            ? doneJobs
+            : allJobs;
+
+  const jobRow = (j: JobItem) => {
+    const jobNote = authorizeJobNotes.get(j.id);
+    return (
+      <li key={j.id} className="text-[12.5px]">
+        {/* Nome em linha própria (largura toda menos o "há X min"): no
+            celular, nome + selo + etapa na mesma linha espremiam o nome
+            até virar "p…" — o nome é o que o dono procura na lista. */}
+        <div className="flex items-baseline gap-x-2.5">
+          <span className="mono min-w-0 flex-1 truncate font-semibold">
+            {j.skillName}
+          </span>
+          <span className="shrink-0 text-[var(--dim)]">{timeAgo(j.updatedAt)}</span>
+        </div>
+        <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+          <JobStatusBadge job={j} />
+          {(j.status === "queued" || j.status === "installing") && (
+            <span className="shrink-0 text-[var(--dim)]">{jobStepLabel(j)}</span>
+          )}
+          {j.status === "queued" && j.queuePosition != null && (
+            <span className="shrink-0 font-semibold text-violet-300">
+              {j.queuePosition}º na fila
+            </span>
+          )}
+          {j.status === "installing" && j.progress != null && (
+            <span className="mono shrink-0 font-bold text-violet-300">
+              {j.progress}%
+            </span>
+          )}
+        </div>
+        {j.note &&
+          (j.status === "blocked" || j.status === "failed" || j.status === "done") && (
+            <p className="mt-0.5 leading-relaxed text-[var(--dim)]">{j.note}</p>
+          )}
+        {j.authorizedAt && (
+          <div className="mt-1">
+            <AuthorizedNote authorizedAt={j.authorizedAt} />
+          </div>
+        )}
+        {j.canAuthorize && (
+          <div className="mt-1.5">
+            <AuthorizeInstallButton
+              skillName={j.skillName}
+              authorizing={authorizingIds.has(j.id)}
+              onAuthorize={() => onAuthorize(j.id, j.skillName)}
+            />
+            {jobNote && (
+              <p
+                className={`mt-1.5 leading-relaxed ${
+                  jobNote.error ? "text-red-300" : "text-violet-200"
+                }`}
+                role="status"
+              >
+                {jobNote.text}
+              </p>
+            )}
+          </div>
+        )}
+      </li>
+    );
+  };
 
   return (
-    <>
-      {/* Linha fina fixa na borda superior da tela */}
-      <div
-        className="progress-track fixed inset-x-0 top-0 z-[60] h-[5px]"
-        role="progressbar"
-        aria-label="Progresso das instalações em andamento"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        {...(overall != null ? { "aria-valuenow": overall } : {})}
-      >
-        {overall != null ? (
-          <div
-            className="progress-fill h-full bg-[var(--accent)]"
-            style={{ width: `${overall}%` }}
-          />
-        ) : (
-          <div className="progress-indeterminate h-full bg-[var(--accent)]" />
-        )}
-      </div>
+    <div className="mx-auto w-full max-w-[1440px] px-3 pt-3 sm:px-5">
+      <div className="glass rounded-2xl px-4 py-3.5" role="status">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="text-violet-300">
+            <Icon d={I.download} size={16} />
+          </span>
+          <p className="flex-1 text-[14px] font-bold">Instalações em tempo real</p>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fechar o painel de instalações"
+            className="flex min-h-9 items-center gap-1.5 rounded-lg bg-white/7 px-3 text-[12.5px] font-semibold text-[var(--dim)] transition hover:text-[var(--text)]"
+          >
+            <Icon d={I.x} size={14} />
+            Fechar
+          </button>
+        </div>
+        <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--dim)]">
+          {data.installingCount} instalando agora · {data.queuedCount} na fila
+          {data.overallProgress != null && <> · {data.overallProgress}% no geral</>} —
+          esta lista atualiza sozinha a cada poucos segundos enquanto houver
+          instalação em andamento.
+        </p>
 
-      {/* Faixa detalhada logo abaixo do cabeçalho */}
-      <div className="mx-auto w-full max-w-[1440px] px-3 pt-3 sm:px-5" role="status">
-        <div className="glass rounded-2xl px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <span className="text-sky-300">
-              <Icon d={I.download} size={16} />
-            </span>
-            <p className="flex-1 text-[13.5px] font-semibold">
-              {active.length === 1
-                ? active[0]!.kind === "install"
-                  ? active[0]!.status === "installing"
-                    ? "Instalando skill…"
-                    : "Aguardando instalação…"
-                  : active[0]!.status === "installing"
-                    ? "Desinstalando skill…"
-                    : "Aguardando remoção…"
-                : `${active.length} instalações em andamento…`}
-            </p>
-            {overall != null && (
-              <span className="mono text-[13px] font-bold text-sky-300">{overall}%</span>
+        {/* A ÚNICA barra de progresso do app: a do progresso GERAL, em
+            violeta (a pílula do cabeçalho mostra a mesma % só em texto).
+            Por job, o andamento é só texto (etapa + % + posição na
+            fila). Sem porcentagem real ainda, mostra o segmento
+            indeterminado. */}
+        <div className="mt-3">
+          <div className="flex items-baseline justify-between gap-2 text-[12px]">
+            <span className="font-semibold text-[var(--dim)]">Progresso geral</span>
+            {data.overallProgress != null ? (
+              <span className="mono font-bold text-violet-300">{data.overallProgress}%</span>
+            ) : (
+              <span className="text-[var(--dim)]">aguardando as primeiras etapas…</span>
             )}
           </div>
           <div
-            className="progress-track mt-2.5 h-2 rounded-full"
+            className="progress-track mt-1.5 h-2 w-full rounded-full"
             role="progressbar"
-            aria-label="Progresso geral"
+            aria-label="Progresso geral das instalações"
             aria-valuemin={0}
             aria-valuemax={100}
-            {...(overall != null ? { "aria-valuenow": overall } : {})}
+            {...(data.overallProgress != null
+              ? { "aria-valuenow": data.overallProgress }
+              : {})}
           >
-            {overall != null ? (
-              <div
-                className="progress-fill h-full rounded-full bg-[var(--accent)]"
-                style={{ width: `${overall}%` }}
+            {data.overallProgress != null ? (
+              <span
+                className="progress-fill block h-full rounded-full bg-violet-500"
+                style={{ width: `${data.overallProgress}%` }}
               />
             ) : (
-              <div className="progress-indeterminate h-full rounded-full bg-[var(--accent)]" />
+              <span className="progress-indeterminate block h-full rounded-full bg-violet-500" />
             )}
           </div>
-          <ul className="mt-3 space-y-2.5">
-            {active.map((j) => (
-              <li key={j.id}>
-                <div className="flex items-baseline gap-2 text-[12.5px]">
-                  <span className="mono min-w-0 flex-1 truncate font-semibold">
-                    {j.skillName}
-                  </span>
-                  {j.authorizedAt && (
-                    <span className="shrink-0 font-semibold text-amber-300">
-                      autorizada por você
-                    </span>
-                  )}
-                  <span className="shrink-0 text-[var(--dim)]">{jobStepLabel(j)}</span>
-                  {j.progress != null && (
-                    <span className="mono shrink-0 font-bold text-sky-300">{j.progress}%</span>
-                  )}
-                </div>
-                <div
-                  className="progress-track mt-1 h-1.5 rounded-full"
-                  role="progressbar"
-                  aria-label={`Progresso de ${j.skillName}`}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  {...(j.progress != null ? { "aria-valuenow": j.progress } : {})}
-                >
-                  {j.progress != null ? (
-                    <div
-                      className="progress-fill h-full rounded-full bg-sky-400"
-                      style={{ width: `${j.progress}%` }}
-                    />
-                  ) : (
-                    <div className="progress-indeterminate h-full rounded-full bg-sky-400" />
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-          <p className="mt-2.5 text-[12px] leading-relaxed text-[var(--dim)]">
-            A instalação começou no seu clique e vai até o fim sozinha, sem pedir aprovação:
-            baixando, copiando e conferindo os arquivos. Pode continuar navegando — a barra
-            acompanha cada etapa até concluir.
-          </p>
         </div>
+
+        {notice && (
+          <p
+            className={`mt-2.5 rounded-lg px-3 py-2 text-[12.5px] leading-relaxed ${
+              notice.tone === "error"
+                ? "bg-red-400/10 text-red-200"
+                : notice.tone === "busy"
+                  ? "bg-violet-400/10 text-violet-100"
+                  : "bg-emerald-400/10 text-emerald-200"
+            }`}
+            role="status"
+          >
+            {notice.text}
+          </p>
+        )}
+
+        {/* Autorizar todas: aparece só quando há instalação bloqueada
+            aguardando autorização (contagem da ação listInstallPanel).
+            Um clique pede a confirmação aqui mesmo; confirmando, a ação
+            authorizeAll registra a autorização de cada uma e dispara as
+            novas tentativas — cada uma com a revisão de conteúdo, e
+            conteúdo inseguro de verdade continua bloqueado. */}
+        {data.authorizableCount > 0 && (
+          <div className="mt-3 rounded-xl bg-violet-400/10 px-3 py-2.5">
+            {!confirmAll ? (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                <p className="min-w-0 flex-1 text-[12.5px] leading-relaxed">
+                  <strong>
+                    {data.authorizableCount}{" "}
+                    {data.authorizableCount === 1
+                      ? "instalação bloqueada aguardando"
+                      : "instalações bloqueadas aguardando"}
+                  </strong>{" "}
+                  a sua autorização.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setConfirmAll(true)}
+                  disabled={authorizingAll}
+                  aria-label={`Autorizar todas as ${data.authorizableCount} instalações bloqueadas aguardando autorização`}
+                  className="flex min-h-10 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-3.5 text-[13.5px] font-bold text-[var(--on-accent)] transition hover:brightness-110 disabled:opacity-50"
+                >
+                  <Icon d={I.shield} size={15} />
+                  Autorizar todas
+                </button>
+              </div>
+            ) : (
+              <div>
+                <p className="text-[12.5px] leading-relaxed">
+                  Autorizar as {data.authorizableCount} de uma vez? A autorização de
+                  cada uma fica registrada, e cada skill passa pela revisão de
+                  conteúdo no upstream antes de instalar — conteúdo inseguro de
+                  verdade continua bloqueado, com o motivo. A autorização não
+                  cobre isso.
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmAll(false);
+                      onAuthorizeAll();
+                    }}
+                    disabled={authorizingAll}
+                    aria-label={`Confirmar: autorizar todas as ${data.authorizableCount} instalações bloqueadas`}
+                    className="flex min-h-10 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-3.5 text-[13.5px] font-bold text-[var(--on-accent)] transition hover:brightness-110 disabled:opacity-50"
+                  >
+                    <Icon d={I.shield} size={15} />
+                    {authorizingAll ? "Autorizando…" : "Sim, autorizar todas"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmAll(false)}
+                    disabled={authorizingAll}
+                    className="flex min-h-10 items-center justify-center rounded-xl bg-white/7 px-3.5 text-[13px] font-semibold text-[var(--dim)] transition hover:text-[var(--text)] disabled:opacity-50"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Linha compacta da categoria: o andamento da instalação por
+            categoria vive AQUI, numa linha só (categoria, X de Y
+            concluídas, instalando agora, na fila) — os jobs da categoria
+            são jobs normais e aparecem na lista única abaixo, nunca
+            repetidos num painel separado. */}
+        {categoryRun &&
+          (() => {
+            const c = categoryRun.counts;
+            const processed = categoryRun.total - c.pending - c.active;
+            const running = categoryRun.status === "running";
+            return (
+              <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl bg-white/5 px-3 py-2 text-[12.5px]">
+                <span className="font-bold">
+                  Categoria {categoryLabel(categoryRun.category)}
+                </span>
+                <span className="flex-1 text-[var(--dim)]">
+                  {processed} de {categoryRun.total} concluídas
+                  {c.active > 0 && <> · {c.active} instalando agora</>}
+                  {c.pending > 0 && <> · {c.pending} na fila</>}
+                  {!running &&
+                    (categoryRun.status === "cancelled"
+                      ? " · instalação cancelada"
+                      : " · instalação concluída")}
+                </span>
+                {running ? (
+                  <button
+                    type="button"
+                    disabled={cancellingCategory}
+                    onClick={onCancelCategory}
+                    aria-label={`Cancelar a instalação da categoria ${categoryLabel(categoryRun.category)}`}
+                    className="flex min-h-8 items-center gap-1.5 rounded-lg bg-red-500/15 px-2.5 text-[12px] font-bold text-red-300 transition hover:bg-red-500/25 disabled:opacity-50"
+                  >
+                    <Icon d={I.x} size={13} />
+                    {cancellingCategory ? "Cancelando…" : "Cancelar"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onDismissCategory}
+                    aria-label="Fechar a linha da categoria"
+                    className="flex min-h-8 items-center gap-1.5 rounded-lg bg-white/7 px-2.5 text-[12px] font-semibold text-[var(--dim)] transition hover:text-[var(--text)]"
+                  >
+                    <Icon d={I.x} size={13} />
+                    Fechar
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+
+        {/* Abas da lista ÚNICA: os mesmos jobs, filtrados — nunca
+            seções separadas repetindo os mesmos itens. A aba Bloqueadas
+            é a antiga "Aguardando sua autorização": cada linha traz
+            nome, motivo e o botão individual de autorizar. */}
+        <div
+          className="mt-3.5 flex flex-wrap gap-1.5"
+          role="group"
+          aria-label="Filtrar a lista de trabalhos"
+        >
+          {(
+            [
+              { key: "all", label: "Todos", count: allJobs.length },
+              { key: "installing", label: "Instalando", count: installing.length },
+              { key: "queued", label: "Na fila", count: queued.length },
+              { key: "blocked", label: "Bloqueadas", count: blocked.length },
+              { key: "done", label: "Concluídas", count: doneJobs.length },
+            ] as { key: PanelTab; label: string; count: number }[]
+          ).map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              aria-pressed={tab === t.key}
+              onClick={() => setTab(t.key)}
+              className={`min-h-9 rounded-full px-3 text-[12.5px] font-semibold transition ${
+                tab === t.key
+                  ? "bg-[var(--accent)] text-white"
+                  : "bg-white/7 text-[var(--dim)] hover:text-[var(--text)]"
+              }`}
+            >
+              {t.label} ({t.count})
+            </button>
+          ))}
+        </div>
+
+        {visibleJobs.length > 0 ? (
+          <ul className="mt-2.5 max-h-[55vh] space-y-2.5 overflow-y-auto pr-1">
+            {visibleJobs.map(jobRow)}
+          </ul>
+        ) : (
+          <p className="mt-2.5 text-[12.5px] leading-relaxed text-[var(--dim)]">
+            {tab === "blocked"
+              ? "Nenhuma instalação bloqueada aguardando autorização agora."
+              : tab === "installing"
+                ? "Nada instalando neste momento."
+                : tab === "queued"
+                  ? "A fila está vazia agora."
+                  : tab === "done"
+                    ? "Nenhum trabalho concluído por aqui ainda."
+                    : "Nenhum trabalho por aqui agora — as instalações que você pedir aparecem nesta lista."}
+          </p>
+        )}
+
+        <p className="mt-3 text-[12px] leading-relaxed text-[var(--dim)]">
+          A instalação começou no seu clique e vai até o fim sozinha, sem pedir
+          aprovação: baixando, copiando e conferindo os arquivos. Pode fechar
+          este painel e continuar navegando — o botão violeta no topo mostra a
+          contagem e a porcentagem geral em texto.
+        </p>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -453,7 +764,49 @@ function useWarmTranslations(
 // ---------------------------------------------------------------------------
 
 export function App() {
-  const [tab, setTab] = useState<"install" | "uninstall">("install");
+  const queryClient = useQueryClient();
+  // A aba persiste (localStorage + URL): fechar e voltar cai na mesma
+  // página. Jobs ativos NÃO persistem — eles vêm do banco (listInstallPanel).
+  const [tab, setTab] = useState<"install" | "uninstall">(() => {
+    try {
+      const fromUrl = new URLSearchParams(window.location.search).get("tab");
+      if (fromUrl === "uninstall" || fromUrl === "install") return fromUrl;
+      return window.localStorage.getItem("ghost-toolbox:tab") === "uninstall"
+        ? "uninstall"
+        : "install";
+    } catch {
+      return "install";
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("ghost-toolbox:tab", tab);
+      const p = new URLSearchParams(window.location.search);
+      if (tab === "uninstall") p.set("tab", "uninstall");
+      else p.delete("tab");
+      const qs = p.toString();
+      window.history.replaceState(
+        null,
+        "",
+        qs ? `?${qs}` : window.location.pathname,
+      );
+    } catch {
+      /* iframe sem acesso ao histórico: a aba segue só no localStorage */
+    }
+  }, [tab]);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [panelNotice, setPanelNotice] = useState<PanelNotice | null>(null);
+
+  // Esc fecha o painel ao vivo (o Esc dos modais/busca é tratado na
+  // página do catálogo, que tem prioridade por fechar o detalhe antes).
+  useEffect(() => {
+    if (!panelOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPanelOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [panelOpen]);
   const overview = useQuery({
     queryKey: ["overview"],
     queryFn: () => api.getOverview({}),
@@ -467,6 +820,193 @@ export function App() {
     refetchInterval: (query) =>
       (query.state.data?.activeJobs ?? 0) > 0 ? 5000 : false,
   });
+
+  // Painel de instalações ao vivo: TODOS os jobs ativos (sem a janela dos
+  // 30 recentes do listJobs), o progresso geral da pílula do cabeçalho e
+  // os últimos concluídos/bloqueados. Polling de 2s só com o painel
+  // aberto ou com instalação em andamento; parado e fechado, quem
+  // atualiza são as invalidações das mutações e o retorno das tarefas.
+  const panel = useQuery({
+    queryKey: ["install-panel"],
+    queryFn: () => api.listInstallPanel({ finishedLimit: 20 }),
+    refetchInterval: (query) =>
+      panelOpen || (query.state.data?.activeCount ?? 0) > 0 ? 2000 : false,
+  });
+  const pillCount = panel.data?.activeCount ?? overview.data?.activeJobs ?? 0;
+  const pillOverall = panel.data?.overallProgress ?? null;
+
+  // Linha compacta da categoria dentro do painel: a MESMA consulta
+  // ["category-install"] da página do catálogo (cache compartilhado) —
+  // o painel só mostra a linha de resumo e o cancelar; os jobs da
+  // categoria já estão na lista única do painel.
+  const categoryRunQuery = useQuery({
+    queryKey: ["category-install"],
+    queryFn: () => api.getCategoryInstall({}),
+    refetchInterval: (query) =>
+      query.state.data?.run?.status === "running" ? 4000 : false,
+  });
+  const categoryRun = categoryRunQuery.data?.run ?? null;
+  const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
+  const cancelCategoryFromPanel = useMutation({
+    mutationFn: async (runId: number) =>
+      await api.cancelCategoryInstall({ runId }),
+    onSuccess: (res) => {
+      setPanelNotice({
+        tone: "ok",
+        text: `Instalação da categoria ${categoryLabel(res.run.category)} cancelada. O que já foi instalado continua instalado; o resumo fica na linha da categoria, aqui no painel.`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["category-install"] });
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    },
+    onError: (err) =>
+      setPanelNotice({
+        tone: "error",
+        text: `Não foi possível cancelar a categoria: ${err.message}`,
+      }),
+  });
+
+  // Autorizar a partir do painel (mesma ação authorizeInstall dos
+  // cards): estado POR JOB — um conjunto de ids em andamento e a última
+  // observação de cada job — para um clique nunca travar os botões dos
+  // outros jobs em "Autorizando…" (foi o que o print mostrou). E com
+  // repetição automática quando o app responde "ocupado": a chamada
+  // entra na fila de tentativas (callWithBusyRetry) com o aviso na
+  // própria linha do job; se falhar de vez, o botão volta ao normal com
+  // o motivo escrito embaixo dele.
+  const [authorizingIds, setAuthorizingIds] = useState<ReadonlySet<number>>(
+    new Set(),
+  );
+  const authorizingIdsRef = useRef<Set<number>>(new Set());
+  const [authorizeJobNotes, setAuthorizeJobNotes] = useState<
+    ReadonlyMap<number, { text: string; error: boolean }>
+  >(new Map());
+  const [authorizingAll, setAuthorizingAll] = useState(false);
+  const authorizingAllRef = useRef(false);
+
+  const setAuthorizeJobNote = (
+    jobId: number,
+    note: { text: string; error: boolean } | null,
+  ) => {
+    setAuthorizeJobNotes((prev) => {
+      const next = new Map(prev);
+      if (note) next.set(jobId, note);
+      else next.delete(jobId);
+      return next;
+    });
+  };
+
+  const invalidateAfterAuthorize = () => {
+    void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
+    void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    void queryClient.invalidateQueries({ queryKey: ["overview"] });
+    void queryClient.invalidateQueries({ queryKey: ["category-install"] });
+  };
+
+  const authorizeFromPanel = async (jobId: number, name: string) => {
+    if (authorizingIdsRef.current.has(jobId)) return;
+    authorizingIdsRef.current.add(jobId);
+    setAuthorizingIds(new Set(authorizingIdsRef.current));
+    setAuthorizeJobNote(jobId, null);
+    try {
+      const res = await callWithBusyRetry(
+        async () => {
+          try {
+            return await api.authorizeInstall({ jobId });
+          } catch (err) {
+            // Uma tentativa anterior pode ter gravado a autorização
+            // mesmo com a resposta perdida no caminho: "já autorizou"
+            // é sucesso, não erro.
+            if (err instanceof Error && err.message.includes("já autorizou")) {
+              return {
+                ok: true as const,
+                skillName: name,
+                authorizedAt: new Date().toISOString(),
+                newJobId: 0,
+                taskStarted: true,
+              };
+            }
+            throw err;
+          }
+        },
+        (nextAttempt, totalAttempts) =>
+          setAuthorizeJobNote(jobId, {
+            text: `O app está ocupado agora — a autorização entrou na fila e tenta de novo sozinha (tentativa ${nextAttempt} de ${totalAttempts}).`,
+            error: false,
+          }),
+      );
+      setPanelNotice({
+        tone: "ok",
+        text: res.taskStarted
+          ? `Autorização de ${res.skillName} registrada em ${formatDateTime(res.authorizedAt)} — a nova tentativa já entrou na lista do painel.`
+          : `Autorização de ${res.skillName} registrada em ${formatDateTime(res.authorizedAt)}, mas a nova tentativa não começou agora — toque em Instalar no card da skill para tentar de novo.`,
+      });
+      setAuthorizeJobNote(jobId, null);
+      invalidateAfterAuthorize();
+    } catch (err) {
+      setAuthorizeJobNote(jobId, {
+        text: `Não foi possível autorizar: ${err instanceof Error ? err.message : String(err)}`,
+        error: true,
+      });
+    } finally {
+      authorizingIdsRef.current.delete(jobId);
+      setAuthorizingIds(new Set(authorizingIdsRef.current));
+    }
+  };
+
+  // Autorizar TODAS a partir do painel (ação authorizeAll): um clique
+  // registra a autorização de cada bloqueada aguardando e dispara as
+  // novas tentativas juntas, cada uma com a revisão de conteúdo. Com o
+  // app ocupado, a chamada NÃO falha na tela: entra na fila de
+  // tentativas automáticas com o aviso no painel (correção do erro
+  // "The app is busy right now" do print). O resumo real (quantas
+  // entraram, quantas ficaram de fora e por quê) aparece no painel.
+  const authorizeAllFromPanel = async () => {
+    if (authorizingAllRef.current) return;
+    authorizingAllRef.current = true;
+    setAuthorizingAll(true);
+    try {
+      const res = await callWithBusyRetry(
+        async () => await api.authorizeAll({}),
+        (nextAttempt, totalAttempts) =>
+          setPanelNotice({
+            tone: "busy",
+            text: `O app está ocupado com muitas instalações rodando — o "Autorizar todas" entrou na fila e tenta de novo sozinho (tentativa ${nextAttempt} de ${totalAttempts}). Não precisa clicar de novo.`,
+          }),
+      );
+      const skippedNote =
+        res.skipped.length > 0
+          ? ` Ficaram de fora: ${res.skipped.map((s) => `${s.skillName} (${s.reason})`).join("; ")}.`
+          : "";
+      if (res.authorizedCount === 0) {
+        setPanelNotice({
+          tone: "ok",
+          text: `Nenhuma autorização nova foi registrada.${skippedNote}`,
+        });
+      } else if (res.taskStarted) {
+        setPanelNotice({
+          tone: "ok",
+          text: `${res.authorizedCount} ${res.authorizedCount === 1 ? "autorização registrada" : "autorizações registradas"} — as novas tentativas já entraram na lista do painel, cada uma com a revisão de conteúdo antes de instalar.${skippedNote}`,
+        });
+      } else {
+        setPanelNotice({
+          tone: "ok",
+          text: `${res.authorizedCount} ${res.authorizedCount === 1 ? "autorização registrada" : "autorizações registradas"}, mas as novas tentativas não começaram agora — toque em Instalar no card de cada skill para tentar de novo.${skippedNote}`,
+        });
+      }
+      invalidateAfterAuthorize();
+    } catch (err) {
+      setPanelNotice({
+        tone: "error",
+        text: `Não foi possível autorizar todas: o app continuou ocupado depois das tentativas automáticas (${err instanceof Error ? err.message : String(err)}). Nada foi perdido — as bloqueadas continuam na aba Bloqueadas deste painel; toque em "Autorizar todas" para tentar de novo.`,
+      });
+    } finally {
+      authorizingAllRef.current = false;
+      setAuthorizingAll(false);
+    }
+  };
 
   return (
     <div className="min-h-screen">
@@ -500,14 +1040,27 @@ export function App() {
                   instaladas
                 </span>
                 <span>
-                  <strong className="text-sky-300">{nf.format(overview.data.autoCount)}</strong>{" "}
+                  <strong className="text-violet-300">{nf.format(overview.data.autoCount)}</strong>{" "}
                   automáticas
                 </span>
-                {overview.data.activeJobs > 0 && (
-                  <span className="inline-flex items-center gap-1 text-amber-300">
+                {pillCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setPanelOpen((open) => !open)}
+                    aria-expanded={panelOpen}
+                    aria-label={`Painel de instalações em tempo real: ${pillCount} em andamento${pillOverall != null ? `, ${pillOverall}% no geral` : ""}. Toque para ${panelOpen ? "fechar" : "abrir"} o painel.`}
+                    className="inline-flex min-h-9 items-center gap-2 rounded-full bg-violet-400/12 px-3 text-[12.5px] font-bold text-violet-300 ring-1 ring-violet-300/35 transition hover:bg-violet-400/20"
+                  >
                     <Icon d={I.clock} size={13} />
-                    {overview.data.activeJobs} instalando
-                  </span>
+                    {pillCount} instalando
+                    {/* SÓ TEXTO aqui dentro (regra do dono, 2026-12-08
+                        19:59): a ÚNICA barra de progresso do app é a
+                        barra geral do painel "Instalações em tempo real".
+                        A pílula mostra a contagem e a % em texto — a
+                        mini-barra que vivia aqui foi removida. */}
+                    {pillOverall != null && <span className="mono">{pillOverall}%</span>}
+                    <Icon d={panelOpen ? I.chevU : I.chevD} size={13} />
+                  </button>
                 )}
               </div>
             )}
@@ -518,7 +1071,7 @@ export function App() {
                 aria-pressed={tab === "install"}
                 className={`flex min-h-9 items-center gap-2 rounded-lg px-3.5 text-[13.5px] font-semibold transition ${
                   tab === "install"
-                    ? "bg-[var(--accent)] text-white shadow"
+                    ? "bg-[var(--accent)] text-[var(--on-accent)] shadow"
                     : "text-[var(--dim)] hover:text-[var(--text)]"
                 }`}
               >
@@ -531,7 +1084,7 @@ export function App() {
                 aria-pressed={tab === "uninstall"}
                 className={`flex min-h-9 items-center gap-2 rounded-lg px-3.5 text-[13.5px] font-semibold transition ${
                   tab === "uninstall"
-                    ? "bg-[var(--accent)] text-white shadow"
+                    ? "bg-[var(--accent)] text-[var(--on-accent)] shadow"
                     : "text-[var(--dim)] hover:text-[var(--text)]"
                 }`}
               >
@@ -548,7 +1101,40 @@ export function App() {
         </div>
       </header>
 
-      <InstallProgressBar />
+      {panelOpen &&
+        (panel.data ? (
+          <InstallLivePanel
+            data={panel.data}
+            notice={panelNotice}
+            onClose={() => setPanelOpen(false)}
+            authorizingIds={authorizingIds}
+            authorizeJobNotes={authorizeJobNotes}
+            onAuthorize={(jobId, name) => void authorizeFromPanel(jobId, name)}
+            authorizingAll={authorizingAll}
+            onAuthorizeAll={() => void authorizeAllFromPanel()}
+            categoryRun={
+              categoryRun && categoryRun.id !== dismissedRunId
+                ? categoryRun
+                : null
+            }
+            cancellingCategory={cancelCategoryFromPanel.isPending}
+            onCancelCategory={() => {
+              if (categoryRun) cancelCategoryFromPanel.mutate(categoryRun.id);
+            }}
+            onDismissCategory={() => {
+              if (categoryRun) setDismissedRunId(categoryRun.id);
+            }}
+          />
+        ) : (
+          <div className="mx-auto w-full max-w-[1440px] px-3 pt-3 sm:px-5">
+            <div
+              className="glass rounded-2xl px-4 py-3.5 text-[13px] text-[var(--dim)]"
+              role="status"
+            >
+              Carregando o painel de instalações…
+            </div>
+          </div>
+        ))}
 
       <main className="mx-auto w-full max-w-[1440px] px-3 pb-28 pt-4 sm:px-5">
         {tab === "install" ? (
@@ -569,205 +1155,6 @@ export function App() {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Instalação por categoria — painel da fila
-//
-// Mostra a run mais recente de "Instalar todas desta categoria": barra
-// geral com o progresso REAL (itens fechados / total da fila), o estado
-// por skill (instalando agora, instaladas, bloqueadas, falhas e puladas,
-// sempre com o motivo), o botão de cancelar enquanto roda e, no fim, o
-// resumo completo. A fila vive no banco — recarregar a página não perde
-// nada; este painel só lê o estado pela ação getCategoryInstall.
-// ---------------------------------------------------------------------------
-
-function categoryItemLabel(item: CategoryRunItem): { text: string; tone: "green" | "blue" | "amber" | "red" | "gray" } {
-  switch (item.status) {
-    case "active":
-      return { text: "Instalando…", tone: "blue" };
-    case "done":
-      return { text: "Instalada", tone: "green" };
-    case "blocked_security":
-      return { text: "Bloqueada — aguardando autorização", tone: "amber" };
-    case "blocked_catalog":
-      return { text: "Bloqueada no catálogo — pulada", tone: "red" };
-    case "failed":
-      return { text: "Falhou", tone: "red" };
-    case "skipped_installed":
-      return { text: "Já instalada — pulada", tone: "gray" };
-    case "skipped_hidden":
-      return { text: "Oculta — pulada", tone: "gray" };
-    case "cancelled":
-      return { text: "Cancelada", tone: "gray" };
-    default:
-      return { text: "Na fila", tone: "gray" };
-  }
-}
-
-function CategoryRunPanel({
-  run,
-  onCancel,
-  cancelling,
-  onAuthorize,
-  authorizing,
-  onDismiss,
-}: {
-  run: CategoryRun;
-  onCancel: () => void;
-  cancelling: boolean;
-  onAuthorize: (jobId: number, name: string) => void;
-  authorizing: boolean;
-  onDismiss: () => void;
-}) {
-  const c = run.counts;
-  const processed = run.total - c.pending - c.active;
-  const pct = run.total > 0 ? Math.round((processed / run.total) * 100) : 100;
-  const running = run.status === "running";
-  const skipped = c.skippedInstalled + c.skippedHidden;
-  const problems = run.items.filter(
-    (i) => i.status === "failed" || i.status === "blocked_catalog" || i.status === "blocked_security",
-  );
-  const recent = [...run.items].slice(-10).reverse();
-
-  return (
-    <div className="glass mt-3 rounded-2xl px-4 py-3.5" role="status">
-      <div className="flex flex-wrap items-center gap-2.5">
-        <span className="text-sky-300">
-          <Icon d={I.download} size={16} />
-        </span>
-        <p className="flex-1 text-[14px] font-bold">
-          {running
-            ? `Instalando a categoria ${categoryLabel(run.category)}…`
-            : run.status === "cancelled"
-              ? `Instalação da categoria ${categoryLabel(run.category)} cancelada`
-              : `Resumo — categoria ${categoryLabel(run.category)}`}
-        </p>
-        {running ? (
-          <button
-            type="button"
-            disabled={cancelling}
-            onClick={onCancel}
-            aria-label={`Cancelar a instalação da categoria ${categoryLabel(run.category)}`}
-            className="flex min-h-9 items-center gap-1.5 rounded-lg bg-red-500/15 px-3 text-[12.5px] font-bold text-red-300 transition hover:bg-red-500/25 disabled:opacity-50"
-          >
-            <Icon d={I.x} size={14} />
-            {cancelling ? "Cancelando…" : "Cancelar"}
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={onDismiss}
-            aria-label="Fechar o resumo da instalação da categoria"
-            className="flex min-h-9 items-center gap-1.5 rounded-lg bg-white/7 px-3 text-[12.5px] font-semibold text-[var(--dim)] transition hover:text-[var(--text)]"
-          >
-            <Icon d={I.x} size={14} />
-            Fechar resumo
-          </button>
-        )}
-      </div>
-
-      <div
-        className="progress-track mt-3 h-2 rounded-full"
-        role="progressbar"
-        aria-label={`Progresso da instalação da categoria ${categoryLabel(run.category)}`}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={pct}
-      >
-        <div
-          className="progress-fill h-full rounded-full bg-[var(--accent)]"
-          style={{ width: `${pct}%` }}
-        />
-      </div>
-      <p className="mt-2 text-[12.5px] text-[var(--dim)]">
-        {processed} de {run.total} skills concluídas ({pct}%)
-        {c.active > 0 && <> · {c.active} instalando agora</>}
-        {c.pending > 0 && <> · {c.pending} na fila</>}
-      </p>
-
-      <div className="mt-2.5 flex flex-wrap gap-1.5">
-        <Badge tone="green">{c.done} instalada(s)</Badge>
-        {c.blockedSecurity > 0 && (
-          <Badge tone="amber">{c.blockedSecurity} bloqueada(s) aguardando autorização</Badge>
-        )}
-        {c.blockedCatalog > 0 && <Badge tone="red">{c.blockedCatalog} bloqueada(s) no catálogo</Badge>}
-        {c.failed > 0 && <Badge tone="red">{c.failed} falha(s)</Badge>}
-        {skipped > 0 && <Badge tone="gray">{skipped} pulada(s)</Badge>}
-        {c.cancelled > 0 && <Badge tone="gray">{c.cancelled} cancelada(s)</Badge>}
-      </div>
-
-      {running && recent.length > 0 && (
-        <ul className="mt-3 space-y-1.5">
-          {recent.map((item) => {
-            const label = categoryItemLabel(item);
-            return (
-              <li key={item.id} className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px]">
-                <span className="mono min-w-0 flex-1 truncate font-semibold">{item.skillName}</span>
-                <Badge tone={label.tone}>{label.text}</Badge>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-
-      {!running && (
-        <p className="mt-3 text-[13px] leading-relaxed text-[var(--text)]/85">
-          Resultado: <strong>{c.done} instalada(s)</strong>
-          {c.blockedSecurity > 0 && (
-            <>
-              , <strong>{c.blockedSecurity} bloqueada(s) na verificação de segurança</strong>{" "}
-              aguardando a sua autorização (botão “Autorizar e instalar” no card de cada uma ou
-              na lista abaixo)
-            </>
-          )}
-          {c.failed > 0 && <>, <strong>{c.failed} falha(s)</strong></>}
-          {c.blockedCatalog > 0 && <>, {c.blockedCatalog} pulada(s) por bloqueio do catálogo</>}
-          {skipped > 0 && <>, {skipped} pulada(s) (já instaladas ou ocultas)</>}
-          {c.cancelled > 0 && <>, {c.cancelled} cancelada(s) antes de começar</>}.
-        </p>
-      )}
-
-      {problems.length > 0 && (
-        <ul className="mt-2.5 max-h-56 space-y-2 overflow-y-auto pr-1">
-          {problems.map((item) => {
-            const label = categoryItemLabel(item);
-            return (
-              <li key={item.id} className="rounded-lg bg-white/5 px-3 py-2">
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px]">
-                  <span className="mono font-semibold">{item.skillName}</span>
-                  <Badge tone={label.tone}>{label.text}</Badge>
-                  {item.jobAuthorizedAt && (
-                    <span className="font-semibold text-amber-300">
-                      Autorizada em {formatDateTime(item.jobAuthorizedAt)}
-                    </span>
-                  )}
-                </div>
-                {item.note && (
-                  <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">{item.note}</p>
-                )}
-                {item.canAuthorize && item.jobId != null && (
-                  <div className="mt-2">
-                    <AuthorizeInstallButton
-                      skillName={item.skillName}
-                      authorizing={authorizing}
-                      onAuthorize={() => onAuthorize(item.jobId!, item.skillName)}
-                    />
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {running && (
-        <p className="mt-2.5 text-[12px] leading-relaxed text-[var(--dim)]">
-          A fila anda sozinha, uma skill por vez, em lotes — pode navegar ou fechar e voltar:
-          o andamento fica salvo. Cancelar para a fila; o lote já em andamento termina e o
-          resultado dele continua valendo.
-        </p>
-      )}
-    </div>
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Página 1 — Instalar (catálogo)
@@ -782,31 +1169,183 @@ const FILTERS: { key: CatalogFilter; label: string }[] = [
   { key: "hidden", label: "Ocultas" },
 ];
 
+// ---------------------------------------------------------------------------
+// Persistência da página do catálogo (top 5, item 2): busca, filtro,
+// categoria, ordenação, página e seleção sobrevivem a fechar e voltar —
+// guardados em localStorage e espelhados na URL (URL tem prioridade ao
+// abrir). Jobs ativos NÃO entram aqui: eles vêm do banco, via
+// listInstallPanel.
+// ---------------------------------------------------------------------------
+
+type SelEntry = { id: number; name: string };
+
+const CATALOG_LS_KEY = "ghost-toolbox:catalog:v1";
+
+type CatalogPersisted = {
+  searchInput: string;
+  category: string;
+  filter: CatalogFilter;
+  sort: "name" | "category";
+  page: number;
+  selected: SelEntry[];
+};
+
+function loadCatalogPersisted(): CatalogPersisted {
+  let stored: Partial<CatalogPersisted> = {};
+  try {
+    const raw = window.localStorage.getItem(CATALOG_LS_KEY);
+    if (raw) stored = JSON.parse(raw) as Partial<CatalogPersisted>;
+  } catch {
+    stored = {};
+  }
+  let params: URLSearchParams | null = null;
+  try {
+    params = new URLSearchParams(window.location.search);
+  } catch {
+    params = null;
+  }
+  const filters: CatalogFilter[] = [
+    "all",
+    "not_installed",
+    "installed",
+    "recommended",
+    "blocked",
+    "hidden",
+  ];
+  const urlFilter = params?.get("filter") ?? null;
+  const urlSort = params?.get("sort") ?? null;
+  const urlPage = Number(params?.get("page") ?? "");
+  const selectedRaw = Array.isArray(stored.selected) ? stored.selected : [];
+  return {
+    searchInput:
+      params?.get("q") ??
+      (typeof stored.searchInput === "string" ? stored.searchInput : ""),
+    category:
+      params?.get("cat") ??
+      (typeof stored.category === "string" ? stored.category : ""),
+    filter:
+      urlFilter && filters.includes(urlFilter as CatalogFilter)
+        ? (urlFilter as CatalogFilter)
+        : stored.filter && filters.includes(stored.filter)
+          ? stored.filter
+          : "all",
+    sort:
+      urlSort === "category" || urlSort === "name"
+        ? urlSort
+        : stored.sort === "category"
+          ? "category"
+          : "name",
+    page:
+      Number.isFinite(urlPage) && urlPage >= 1
+        ? Math.floor(urlPage)
+        : typeof stored.page === "number" && stored.page >= 1
+          ? Math.floor(stored.page)
+          : 1,
+    selected: selectedRaw.filter(
+      (s): s is SelEntry =>
+        typeof s?.id === "number" && typeof s?.name === "string",
+    ),
+  };
+}
+
 function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
   const queryClient = useQueryClient();
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const [category, setCategory] = useState("");
-  const [filter, setFilter] = useState<CatalogFilter>("all");
-  const [sort, setSort] = useState<"name" | "category">("name");
-  const [page, setPage] = useState(1);
-  const [selected, setSelected] = useState<Map<number, CatalogItem>>(new Map());
+  const [persisted] = useState<CatalogPersisted>(() => loadCatalogPersisted());
+  const [searchInput, setSearchInput] = useState(persisted.searchInput);
+  const [search, setSearch] = useState(persisted.searchInput.trim());
+  const [category, setCategory] = useState(persisted.category);
+  const [filter, setFilter] = useState<CatalogFilter>(persisted.filter);
+  const [sort, setSort] = useState<"name" | "category">(persisted.sort);
+  const [page, setPage] = useState(persisted.page);
+  const [selected, setSelected] = useState<Map<number, SelEntry>>(
+    () => new Map(persisted.selected.map((s) => [s.id, s])),
+  );
+  // Estado otimista do botão Instalar (top 5, item 1): ids que acabaram
+  // de ser clicados e ainda não têm o estado real do job no card.
+  const [startingIds, setStartingIds] = useState<Set<number>>(new Set());
+  const [startErrors, setStartErrors] = useState<Map<number, string>>(
+    new Map(),
+  );
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const startingRef = useRef<Set<number>>(new Set());
   const [detailId, setDetailId] = useState<number | null>(null);
   const [confirmCategory, setConfirmCategory] = useState<{
     category: string;
     installable: number;
   } | null>(null);
-  const [dismissedRunId, setDismissedRunId] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Debounce da busca — a primeira execução é pulada de propósito: a
+  // busca e a página restauradas (localStorage/URL) já nascem certas e
+  // não podem ser resetadas para a página 1 ao montar.
+  const searchMountRef = useRef(true);
   useEffect(() => {
+    if (searchMountRef.current) {
+      searchMountRef.current = false;
+      return;
+    }
     const t = setTimeout(() => {
       setSearch(searchInput.trim());
       setPage(1);
     }, 350);
     return () => clearTimeout(t);
   }, [searchInput]);
+
+  // Persiste busca/filtros/ordenação/categoria/página/seleção a cada
+  // mudança (localStorage + URL). Jobs ativos nunca entram aqui.
+  useEffect(() => {
+    const data: CatalogPersisted = {
+      searchInput,
+      category,
+      filter,
+      sort,
+      page,
+      selected: [...selected.values()],
+    };
+    try {
+      window.localStorage.setItem(CATALOG_LS_KEY, JSON.stringify(data));
+    } catch {
+      /* sem localStorage: a URL ainda guarda o estado */
+    }
+    try {
+      const p = new URLSearchParams(window.location.search);
+      if (searchInput.trim()) p.set("q", searchInput.trim());
+      else p.delete("q");
+      if (category) p.set("cat", category);
+      else p.delete("cat");
+      if (filter !== "all") p.set("filter", filter);
+      else p.delete("filter");
+      if (sort !== "name") p.set("sort", sort);
+      else p.delete("sort");
+      if (page > 1) p.set("page", String(page));
+      else p.delete("page");
+      const qs = p.toString();
+      window.history.replaceState(
+        null,
+        "",
+        qs ? `?${qs}` : window.location.pathname,
+      );
+    } catch {
+      /* iframe sem acesso ao histórico: fica só o localStorage */
+    }
+  }, [searchInput, category, filter, sort, page, selected]);
+
+  const hasActiveFilters =
+    searchInput.trim() !== "" ||
+    category !== "" ||
+    filter !== "all" ||
+    sort !== "name";
+  const clearFilters = () => {
+    setSearchInput("");
+    setSearch("");
+    setCategory("");
+    setFilter("all");
+    setSort("name");
+    setPage(1);
+  };
 
   useEffect(() => () => {
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
@@ -826,15 +1365,18 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
     staleTime: 300_000,
   });
 
-  // Trabalhos primeiro: é o estado deles que liga/desliga o polling do
-  // catálogo. Sem intervalo próprio aqui — quem mantém esta consulta
-  // atualizada é a barra de progresso no topo (mesma chave ["jobs"], com
-  // polling de 4s em andamento e 20s parado) e as invalidações das
-  // mutações; um segundo timer só duplicava as chamadas.
-  const jobs = useQuery({
-    queryKey: ["jobs"],
-    queryFn: () => api.listJobs({ limit: 30 }),
-    refetchInterval: false,
+  // Trabalhos: a MESMA consulta do painel ao vivo do cabeçalho
+  // (["install-panel"], compartilhada com o App) — TODOS os ativos, um
+  // por skill, com a posição na fila. Ela NÃO rende lista nenhuma aqui:
+  // o único log é o painel do topo; esta consulta alimenta só o reparo
+  // pontual dos cards (a contagem bate com a pílula do cabeçalho porque
+  // é a mesma fonte). Polling de 2s só enquanto há trabalho ativo;
+  // parado, nada de refetch.
+  const panel = useQuery({
+    queryKey: ["install-panel"],
+    queryFn: () => api.listInstallPanel({ finishedLimit: 20 }),
+    refetchInterval: (query) =>
+      (query.state.data?.activeCount ?? 0) > 0 ? 2000 : false,
   });
   // Fila de instalação por categoria: vive no banco, então esta consulta é
   // o que reconstrói o painel depois de recarregar a página. Polling de 4s
@@ -847,11 +1389,6 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
   });
   const categoryRun = categoryRunQuery.data?.run ?? null;
   const categoryRunActive = categoryRun?.status === "running";
-  const hasActiveJobs =
-    categoryRunActive ||
-    (jobs.data?.jobs ?? []).some(
-      (j) => j.status === "queued" || j.status === "installing",
-    );
 
   const catalog = useQuery({
     queryKey: ["catalog", { search, category, filter, sort, page }],
@@ -860,46 +1397,296 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
     // piscando para o esqueleto a cada troca de página/filtro).
     placeholderData: keepPreviousData,
     staleTime: 30_000,
-    // Polling só enquanto há instalação em andamento (é quando o selo e o
-    // progresso dos cards mudam). Parado, a grade não se refaz a cada 20s.
-    refetchInterval: hasActiveJobs ? 5000 : false,
+    // SEM polling e SEM invalidação durante a instalação (top 5, item
+    // 3): quem mantém os cards atualizados é o reparo pontual a partir
+    // do painel ao vivo (effect abaixo) — a grade não se refaz, o
+    // scroll e a seleção não se movem.
   });
   // Tradução dos trechos em segundo plano: a grade nunca espera por ela.
   useWarmTranslations(catalog.data?.items ?? [], "catalog");
 
+  // Reparo pontual dos cards (top 5, item 3): quando o painel ao vivo
+  // muda, só os cards das skills com job novo são atualizados no cache
+  // do catálogo — a grade NÃO é refeita nem invalidada durante a
+  // instalação, e o scroll/seleção ficam onde estavam.
+  useEffect(() => {
+    if (!panel.data) return;
+    const byCat = new Map<number, JobItem>();
+    for (const j of [...panel.data.active, ...panel.data.finished]) {
+      if (j.kind !== "install" || j.catalogId == null) continue;
+      const prev = byCat.get(j.catalogId);
+      if (!prev || j.id > prev.id) byCat.set(j.catalogId, j);
+    }
+    if (byCat.size === 0) return;
+    queryClient.setQueriesData<ApiResponse<typeof api, "listCatalog">>(
+      { queryKey: ["catalog"] },
+      (old) => {
+        if (!old) return old;
+        let changed = false;
+        const items = old.items.map((it) => {
+          const j = byCat.get(it.id);
+          if (!j) return it;
+          changed = true;
+          return {
+            ...it,
+            installed: j.status === "done" ? true : it.installed,
+            jobStatus: j.status,
+            jobStep: j.step,
+            jobProgress: j.progress,
+            jobId: j.id,
+            jobNote: j.note,
+            jobAuthorizedAt: j.authorizedAt ?? it.jobAuthorizedAt,
+            canAuthorize: j.canAuthorize,
+            jobQueuePosition: j.queuePosition,
+          };
+        });
+        return changed ? { ...old, items } : old;
+      },
+    );
+  }, [panel.data, queryClient]);
+
+  // Quando trabalhos concluem (a contagem de ativos cai), só os
+  // CONTADORES atualizam — overview e categorias — sem refazer a grade.
+  const prevActiveCountRef = useRef<number | null>(null);
+  useEffect(() => {
+    const count = panel.data?.activeCount;
+    if (count == null) return;
+    if (
+      prevActiveCountRef.current != null &&
+      count < prevActiveCountRef.current
+    ) {
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+    }
+    prevActiveCountRef.current = count;
+  }, [panel.data?.activeCount, queryClient]);
+
+  // O estado otimista "Iniciando…" sai do card quando o estado real do
+  // job aparece nele (via reparo pontual acima ou refetch da grade).
+  useEffect(() => {
+    if (!catalog.data) return;
+    setStartingIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set(prev);
+      let changed = false;
+      for (const it of catalog.data.items) {
+        if (
+          next.has(it.id) &&
+          (it.jobStatus === "queued" ||
+            it.jobStatus === "installing" ||
+            it.installed)
+        ) {
+          next.delete(it.id);
+          startingRef.current.delete(it.id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [catalog.data]);
+
   const installMutation = useMutation({
-    mutationFn: async (ids: number[]) => await api.requestInstall({ catalogIds: ids }),
-    onSuccess: (res) => {
+    mutationFn: async (vars: { entries: SelEntry[]; fromSelection: boolean }) => {
+      // requestInstall aceita até 30 ids por chamada: o lote anda em
+      // grupos de 30, um grupo por vez, todos na mesma fila de jobs —
+      // e só porque o dono clicou (nada de retomada automática).
+      const queued: { jobId: number; name: string }[] = [];
+      const skipped: { name: string; reason: string }[] = [];
+      let taskStarted = false;
+      for (let i = 0; i < vars.entries.length; i += 30) {
+        const chunk = vars.entries.slice(i, i + 30);
+        const res = await api.requestInstall({
+          catalogIds: chunk.map((e) => e.id),
+        });
+        queued.push(...res.queued);
+        skipped.push(...res.skipped);
+        taskStarted = taskStarted || res.taskStarted;
+      }
+      return { queued, skipped, taskStarted };
+    },
+    onSuccess: (res, vars) => {
       const parts: string[] = [];
       if (res.queued.length) {
         parts.push(
           res.taskStarted
-            ? `Instalação de ${res.queued.length} skill(s) começou agora — acompanhe cada etapa na barra de progresso no topo, até chegar em 100%.`
-            : `Não foi possível iniciar a instalação de ${res.queued.length} skill(s) agora — veja o motivo na lista de trabalhos e tente de novo.`,
+            ? `Instalação de ${res.queued.length} skill(s) começou agora — acompanhe cada etapa no painel de instalações ao vivo, pelo botão violeta “instalando” no topo da tela.`
+            : `Não foi possível iniciar a instalação de ${res.queued.length} skill(s) agora — veja o motivo no painel de instalações ao vivo (botão violeta no topo) e tente de novo.`,
         );
       }
       for (const s of res.skipped) parts.push(`${s.name}: ${s.reason}.`);
       showNotice(parts.join(" ") || "Nada para instalar.");
-      setSelected(new Map());
-      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
+      if (vars.fromSelection) setSelected(new Map());
+      // Estado otimista: quem entrou na fila segue "Iniciando…" até o
+      // estado real aparecer no card (reparo pontual do painel, com
+      // teto de segurança de 20s); quem foi pulado volta a "Instalar"
+      // com o motivo no card.
+      const queuedNames = new Set(res.queued.map((q) => q.name));
+      const skippedByName = new Map(res.skipped.map((s) => [s.name, s.reason]));
+      const stillStarting: number[] = [];
+      setStartingIds((prev) => {
+        const next = new Set(prev);
+        for (const e of vars.entries) {
+          if (queuedNames.has(e.name)) {
+            stillStarting.push(e.id);
+            continue;
+          }
+          next.delete(e.id);
+          startingRef.current.delete(e.id);
+        }
+        return next;
+      });
+      setStartErrors((prev) => {
+        const next = new Map(prev);
+        for (const e of vars.entries) {
+          const reason = skippedByName.get(e.name);
+          if (reason && !queuedNames.has(e.name)) next.set(e.id, reason);
+        }
+        return next;
+      });
+      if (stillStarting.length > 0) {
+        const ids = [...stillStarting];
+        setTimeout(() => {
+          setStartingIds((prev) => {
+            const next = new Set(prev);
+            for (const id of ids) {
+              next.delete(id);
+              startingRef.current.delete(id);
+            }
+            return next;
+          });
+        }, 20000);
+      }
+      // Sem invalidar o catálogo: os cards se atualizam pelo reparo
+      // pontual do painel ao vivo; aqui só os contadores e o painel.
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
     },
-    onError: (err) => showNotice(`Não foi possível pedir a instalação: ${err.message}`),
+    onError: (err, vars) => {
+      // Falhou antes de qualquer report: os cards voltam a "Instalar"
+      // com o motivo.
+      setStartingIds((prev) => {
+        const next = new Set(prev);
+        for (const e of vars.entries) {
+          next.delete(e.id);
+          startingRef.current.delete(e.id);
+        }
+        return next;
+      });
+      setStartErrors((prev) => {
+        const next = new Map(prev);
+        for (const e of vars.entries) next.set(e.id, err.message);
+        return next;
+      });
+      showNotice(`Não foi possível pedir a instalação: ${err.message}`);
+    },
   });
 
+  // Instalar responde no pointer-down (top 5, item 1): o card vira
+  // "Iniciando…" + selo "na fila" NA HORA, sem esperar o poll de 2s nem
+  // a resposta da ação. O primeiro report da tarefa troca o otimista
+  // pelo estado real (baixando/copiando/conferindo). A guarda por ref
+  // impede disparo duplo (pointer-down + click do mesmo gesto).
+  const beginInstall = (entries: SelEntry[], fromSelection = false) => {
+    const fresh = entries.filter((e) => !startingRef.current.has(e.id));
+    if (fresh.length === 0) return;
+    for (const e of fresh) startingRef.current.add(e.id);
+    setStartingIds((prev) => new Set([...prev, ...fresh.map((e) => e.id)]));
+    setStartErrors((prev) => {
+      if (fresh.every((e) => !prev.has(e.id))) return prev;
+      const next = new Map(prev);
+      for (const e of fresh) next.delete(e.id);
+      return next;
+    });
+    installMutation.mutate({ entries: fresh, fromSelection });
+  };
+
+  // "Selecionar todas do filtro (N)": busca TODOS os ids que casam com
+  // busca/filtros atuais (ação listCatalogIds, sem paginação) e
+  // seleciona os que dá para instalar — já instaladas e bloqueadas do
+  // catálogo ficam de fora, como no checkbox de cada card.
+  const selectAllMutation = useMutation({
+    mutationFn: async () =>
+      await api.listCatalogIds({ search, category, filter, sort }),
+    onSuccess: (res) => {
+      const selectable = res.items.filter((i) => !i.installed && !i.blocked);
+      setSelected(
+        new Map(selectable.map((i) => [i.id, { id: i.id, name: i.name }])),
+      );
+      showNotice(
+        selectable.length === res.items.length
+          ? `${nf.format(selectable.length)} skills do filtro selecionadas.`
+          : `${nf.format(selectable.length)} de ${nf.format(res.items.length)} skills do filtro selecionadas — as já instaladas e as bloqueadas do catálogo ficaram de fora.`,
+      );
+    },
+    onError: (err) =>
+      showNotice(`Não foi possível selecionar todas do filtro: ${err.message}`),
+  });
+
+  // "Ocultar selecionadas" da barra de lote: uma chamada só para todas
+  // (ação setSkillsHidden) — ocultar não desinstala nada.
+  const bulkHideMutation = useMutation({
+    mutationFn: async (ids: number[]) =>
+      await api.setSkillsHidden({ ids, hidden: true }),
+    onSuccess: (res) => {
+      showNotice(
+        `${nf.format(res.updated)} skill(s) ocultadas — saíram da lista de instalar e continuam instaladas, se já estavam. Para desfazer, use o filtro “Ocultas”.`,
+      );
+      setSelected(new Map());
+      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
+      void queryClient.invalidateQueries({ queryKey: ["categories"] });
+      void queryClient.invalidateQueries({ queryKey: ["overview"] });
+    },
+    onError: (err) =>
+      showNotice(`Não foi possível ocultar as selecionadas: ${err.message}`),
+  });
+
+  // Autorizar pelos cards/detalhe: estado POR JOB (conjunto de ids em
+  // andamento) — um clique não trava os botões das outras skills — e
+  // repetição automática quando o app responde "ocupado"
+  // (callWithBusyRetry), igual ao painel. Ao terminar (sucesso ou
+  // falha), o id sai do conjunto e o botão volta ao estado real.
+  const [authorizingIds, setAuthorizingIds] = useState<ReadonlySet<number>>(
+    new Set(),
+  );
   const authorizeMutation = useMutation({
-    mutationFn: async (args: { jobId: number; name: string }) =>
-      await api.authorizeInstall({ jobId: args.jobId }),
+    mutationFn: async (args: { jobId: number; name: string }) => {
+      try {
+        return await callWithBusyRetry(() =>
+          api.authorizeInstall({ jobId: args.jobId }),
+        );
+      } catch (err) {
+        // Uma tentativa anterior pode ter gravado a autorização mesmo
+        // com a resposta perdida no caminho: "já autorizou" é sucesso.
+        if (err instanceof Error && err.message.includes("já autorizou")) {
+          return {
+            ok: true as const,
+            skillName: args.name,
+            authorizedAt: new Date().toISOString(),
+            newJobId: 0,
+            taskStarted: true,
+          };
+        }
+        throw err;
+      }
+    },
+    onMutate: (args) =>
+      setAuthorizingIds((prev) => new Set(prev).add(args.jobId)),
+    onSettled: (_res, _err, args) =>
+      setAuthorizingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(args.jobId);
+        return next;
+      }),
     onSuccess: (res) => {
       showNotice(
         res.taskStarted
-          ? `Autorização de ${res.skillName} registrada em ${formatDateTime(res.authorizedAt)}. A nova tentativa começou agora, com revisão do conteúdo no upstream — acompanhe cada etapa na barra de progresso no topo. Se o conteúdo for inseguro de verdade, ela volta a ficar bloqueada, com o motivo.`
+          ? `Autorização de ${res.skillName} registrada em ${formatDateTime(res.authorizedAt)}. A nova tentativa começou agora, com revisão do conteúdo no upstream — acompanhe cada etapa no painel de instalações ao vivo (botão violeta no topo). Se o conteúdo for inseguro de verdade, ela volta a ficar bloqueada, com o motivo.`
           : `Autorização de ${res.skillName} registrada em ${formatDateTime(res.authorizedAt)}, mas a nova tentativa não começou agora — toque em Instalar para tentar de novo.`,
       );
-      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
       void queryClient.invalidateQueries({ queryKey: ["skill-detail"] });
     },
     onError: (err) => showNotice(`Não foi possível autorizar: ${err.message}`),
@@ -909,14 +1696,13 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
     mutationFn: async (cat: string) => await api.startCategoryInstall({ category: cat }),
     onSuccess: (res) => {
       setConfirmCategory(null);
-      setDismissedRunId(null);
       showNotice(
-        `Instalação da categoria ${categoryLabel(res.run.category)} começou agora: ${res.run.counts.pending + res.run.counts.active} skill(s) na fila, uma por vez — acompanhe o progresso e o estado de cada skill no painel da categoria. Já instaladas, ocultas e bloqueadas do catálogo foram puladas e aparecem no resumo.`,
+        `Instalação da categoria ${categoryLabel(res.run.category)} começou agora: ${res.run.counts.pending + res.run.counts.active} skill(s) na fila, uma por vez — acompanhe tudo no painel único de instalações, pelo botão violeta "instalando" no topo da tela (a categoria aparece lá numa linha de resumo). Já instaladas, ocultas e bloqueadas do catálogo foram puladas e aparecem no resumo.`,
       );
       void queryClient.invalidateQueries({ queryKey: ["category-install"] });
-      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
       void queryClient.invalidateQueries({ queryKey: ["categories"] });
     },
     onError: (err) => {
@@ -925,31 +1711,16 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
     },
   });
 
-  const cancelCategoryMutation = useMutation({
-    mutationFn: async (runId: number) => await api.cancelCategoryInstall({ runId }),
-    onSuccess: (res) => {
-      showNotice(
-        `Instalação da categoria ${categoryLabel(res.run.category)} cancelada. O que já foi instalado continua instalado; o resumo final está no painel da categoria.`,
-      );
-      void queryClient.invalidateQueries({ queryKey: ["category-install"] });
-      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
-      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
-      void queryClient.invalidateQueries({ queryKey: ["overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["categories"] });
-    },
-    onError: (err) => showNotice(`Não foi possível cancelar: ${err.message}`),
-  });
-
-  // Quando a fila da categoria fecha um item, os selos do catálogo mudam:
-  // enquanto ela roda, o polling do catálogo (hasActiveJobs) cobre isso;
-  // ao terminar, uma invalidação final garante a grade atualizada.
+  // Quando a fila da categoria fecha um item, os selos dos cards mudam
+  // pelo reparo pontual do painel ao vivo (os jobs da categoria são jobs
+  // normais); ao terminar a run, só os contadores são invalidados.
   const runStatusRef = useRef<string | null>(null);
   useEffect(() => {
     const status = categoryRun?.status ?? null;
     if (runStatusRef.current === "running" && status !== "running" && status != null) {
-      void queryClient.invalidateQueries({ queryKey: ["catalog"] });
       void queryClient.invalidateQueries({ queryKey: ["categories"] });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     }
     runStatusRef.current = status;
@@ -972,6 +1743,7 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
       void queryClient.invalidateQueries({ queryKey: ["catalog"] });
       void queryClient.invalidateQueries({ queryKey: ["categories"] });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
       void queryClient.invalidateQueries({ queryKey: ["skill-detail"] });
     },
     onError: (err) => showNotice(`Não foi possível atualizar a visibilidade: ${err.message}`),
@@ -981,15 +1753,82 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
     setSelected((prev) => {
       const next = new Map(prev);
       if (next.has(item.id)) next.delete(item.id);
-      else next.set(item.id, item);
+      else next.set(item.id, { id: item.id, name: item.name });
       return next;
     });
   };
 
-  const activeJobs = (jobs.data?.jobs ?? []).filter(
-    (j) => j.status === "queued" || j.status === "installing",
-  );
-  const recentJobs = (jobs.data?.jobs ?? []).slice(0, 8);
+  // Atalhos de teclado (top 5, item 4): "/" foca a busca; setas movem o
+  // foco entre os cards; Enter abre o detalhe do card focado; Esc fecha
+  // modal e limpa a busca; "I" instala as selecionadas; "?" abre a
+  // lista de atalhos. Nenhuma tecla é roubada enquanto o dono digita
+  // (busca, selects, textos) — só o Esc passa, e o foco é sempre
+  // visível pelo anel violeta (:focus-visible no theme.css).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target != null &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (e.key === "Escape") {
+        if (detailId != null) setDetailId(null);
+        else if (confirmCategory) setConfirmCategory(null);
+        else if (showShortcuts) setShowShortcuts(false);
+        else if (target === searchRef.current && searchInput) {
+          setSearchInput("");
+          searchRef.current?.blur();
+        }
+        return;
+      }
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (detailId != null || confirmCategory || showShortcuts) return;
+      if (e.key === "/") {
+        e.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      } else if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcuts(true);
+      } else if (e.key.toLowerCase() === "i") {
+        if (selected.size > 0) {
+          e.preventDefault();
+          beginInstall([...selected.values()], true);
+        }
+      } else if (e.key === "Enter") {
+        const el = document.activeElement as HTMLElement | null;
+        const cardId = el?.dataset?.cardId;
+        if (cardId) {
+          e.preventDefault();
+          setDetailId(Number(cardId));
+        }
+      } else if (e.key.startsWith("Arrow")) {
+        const cards = Array.from(
+          gridRef.current?.querySelectorAll<HTMLElement>("[data-card-id]") ??
+            [],
+        );
+        if (cards.length === 0) return;
+        const active = document.activeElement as HTMLElement | null;
+        const idx = active
+          ? cards.findIndex((c) => c === active || c.contains(active))
+          : -1;
+        const nextIdx =
+          e.key === "ArrowDown" || e.key === "ArrowRight"
+            ? idx < 0
+              ? 0
+              : Math.min(cards.length - 1, idx + 1)
+            : idx < 0
+              ? 0
+              : Math.max(0, idx - 1);
+        e.preventDefault();
+        cards[nextIdx]?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   const sidebarBtn = (active: boolean) =>
     `flex w-full items-center gap-2 rounded-lg px-2.5 py-[7px] text-left text-[13px] transition ${
@@ -1116,6 +1955,7 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
               </span>
               <input
                 type="search"
+                ref={searchRef}
                 {...FIELDS.listCatalog.search}
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
@@ -1178,6 +2018,15 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
                   <option value="category">Por categoria</option>
                 </select>
               </label>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={clearFilters}
+                  className="min-h-9 rounded-full bg-white/7 px-3 text-[12.5px] font-semibold text-[var(--dim)] transition hover:text-[var(--text)]"
+                >
+                  Limpar filtros
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -1185,9 +2034,9 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
         {notice && (
           <div
             role="status"
-            className="glass mt-3 flex items-start gap-2.5 rounded-2xl border-sky-300/30 px-4 py-3 text-[13.5px] text-sky-100"
+            className="glass mt-3 flex items-start gap-2.5 rounded-2xl border-violet-300/30 px-4 py-3 text-[13.5px] text-violet-100"
           >
-            <span className="mt-0.5 text-sky-300">
+            <span className="mt-0.5 text-violet-300">
               <Icon d={I.check} size={16} />
             </span>
             <p className="flex-1">{notice}</p>
@@ -1202,77 +2051,10 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
           </div>
         )}
 
-        {/* Painel da instalação por categoria (fila persistida no banco) */}
-        {categoryRun && categoryRun.id !== dismissedRunId && (
-          <CategoryRunPanel
-            run={categoryRun}
-            cancelling={cancelCategoryMutation.isPending}
-            onCancel={() => cancelCategoryMutation.mutate(categoryRun.id)}
-            authorizing={authorizeMutation.isPending}
-            onAuthorize={(jobId, name) => authorizeMutation.mutate({ jobId, name })}
-            onDismiss={() => setDismissedRunId(categoryRun.id)}
-          />
-        )}
-
-        {/* Trabalhos de instalação e desinstalação */}
-        {recentJobs.length > 0 && (
-          <details className="glass mt-3 rounded-2xl px-4 py-3" open={activeJobs.length > 0}>
-            <summary className="cursor-pointer text-[13.5px] font-semibold">
-              Instalações e desinstalações
-              {activeJobs.length > 0 && (
-                <span className="ml-2 text-amber-300">{activeJobs.length} em andamento</span>
-              )}
-            </summary>
-            <ul className="mt-2.5 space-y-2">
-              {recentJobs.map((j: JobItem) => (
-                <li key={j.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
-                  <span className="mono font-semibold">{j.skillName}</span>
-                  <JobStatusBadge job={j} />
-                  {(j.status === "queued" || j.status === "installing") && j.progress != null && (
-                    <span className="mono text-[12px] font-bold text-sky-300">{j.progress}%</span>
-                  )}
-                  <span className="text-[var(--dim)]">{timeAgo(j.updatedAt)}</span>
-                  {(j.status === "queued" || j.status === "installing") && (
-                    <span
-                      className="progress-track h-1.5 w-full rounded-full"
-                      role="progressbar"
-                      aria-label={`Progresso de ${j.skillName}`}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      {...(j.progress != null ? { "aria-valuenow": j.progress } : {})}
-                    >
-                      {j.progress != null ? (
-                        <span
-                          className="progress-fill block h-full rounded-full bg-sky-400"
-                          style={{ width: `${j.progress}%` }}
-                        />
-                      ) : (
-                        <span className="progress-indeterminate block h-full rounded-full bg-sky-400" />
-                      )}
-                    </span>
-                  )}
-                  {j.note && <span className="w-full text-[12.5px] text-[var(--dim)]">{j.note}</span>}
-                  {j.authorizedAt && (
-                    <span className="w-full">
-                      <AuthorizedNote authorizedAt={j.authorizedAt} />
-                    </span>
-                  )}
-                  {j.canAuthorize && (
-                    <span className="w-full pt-0.5">
-                      <AuthorizeInstallButton
-                        skillName={j.skillName}
-                        authorizing={authorizeMutation.isPending}
-                        onAuthorize={() =>
-                          authorizeMutation.mutate({ jobId: j.id, name: j.skillName })
-                        }
-                      />
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </details>
-        )}
+        {/* Sem painel de categoria nem lista de trabalhos aqui: o ÚNICO
+            log do app é o painel "Instalações em tempo real" do topo
+            (unificação de 2026-12-08) — a categoria aparece lá como uma
+            linha compacta e os jobs, na lista única com abas. */}
 
         {/* Contagem + grade */}
         <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 px-1">
@@ -1305,13 +2087,17 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
                 </button>
               );
             })()}
-          {selected.size > 0 && (
+          {catalog.data && catalog.data.total > 0 && (
             <button
               type="button"
-              onClick={() => setSelected(new Map())}
-              className="text-[13px] font-semibold text-[var(--accent)]"
+              disabled={selectAllMutation.isPending}
+              onClick={() => selectAllMutation.mutate()}
+              aria-label={`Selecionar todas as ${catalog.data.total} skills do filtro atual`}
+              className="min-h-9 rounded-full bg-white/7 px-3 text-[12.5px] font-semibold text-[var(--dim)] transition hover:text-[var(--text)] disabled:opacity-50"
             >
-              Limpar seleção ({selected.size})
+              {selectAllMutation.isPending
+                ? "Selecionando…"
+                : `Selecionar todas do filtro (${nf.format(catalog.data.total)})`}
             </button>
           )}
         </div>
@@ -1340,21 +2126,37 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
               : "Nenhuma skill encontrada com esses filtros. Tente outra busca ou limpe a categoria."}
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-3 pt-3 sm:grid-cols-2 xl:grid-cols-3">
+          <div
+            ref={gridRef}
+            className="grid grid-cols-1 gap-3 pt-3 sm:grid-cols-2 xl:grid-cols-3"
+          >
             {catalog.data.items.map((item: CatalogItem) => (
               <CatalogCard
                 key={item.id}
                 item={item}
                 selected={selected.has(item.id)}
+                starting={
+                  startingIds.has(item.id) &&
+                  item.jobStatus !== "queued" &&
+                  item.jobStatus !== "installing"
+                }
+                startError={
+                  !startingIds.has(item.id) &&
+                  item.jobStatus !== "queued" &&
+                  item.jobStatus !== "installing"
+                    ? (startErrors.get(item.id) ?? null)
+                    : null
+                }
                 onToggleSelect={() => toggleSelect(item)}
-                onInstall={() => installMutation.mutate([item.id])}
-                installing={installMutation.isPending}
+                onInstall={() =>
+                  beginInstall([{ id: item.id, name: item.name }])
+                }
                 onAuthorize={() => {
                   if (item.jobId != null) {
                     authorizeMutation.mutate({ jobId: item.jobId, name: item.name });
                   }
                 }}
-                authorizing={authorizeMutation.isPending}
+                authorizing={item.jobId != null && authorizingIds.has(item.jobId)}
                 onToggleHidden={() =>
                   hiddenMutation.mutate({ id: item.id, hidden: !item.hidden, name: item.name })
                 }
@@ -1391,12 +2193,15 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
         )}
       </section>
 
-      {/* Barra de instalação em lote */}
+      {/* Barra de lote fixa no rodapé (top 5, item 5): contador,
+          Instalar selecionadas, Ocultar selecionadas e Limpar seleção.
+          O lote usa a mesma fila de jobs do instalar por card, em
+          grupos, só a partir deste clique. */}
       {selected.size > 0 && (
-        <div className="fixed inset-x-3 bottom-3 z-40 sm:inset-x-auto sm:right-6 sm:w-[430px]">
-          <div className="glass-strong flex items-center gap-3 rounded-2xl p-3.5 shadow-2xl">
-            <p className="flex-1 text-[13.5px]">
-              <strong>{selected.size}</strong> selecionada(s)
+        <div className="fixed inset-x-0 bottom-0 z-40 px-3 pb-safe sm:px-5">
+          <div className="glass-strong mx-auto mb-3 flex max-w-[1100px] flex-wrap items-center gap-2.5 rounded-2xl p-3.5 shadow-2xl">
+            <p className="min-w-0 flex-1 text-[13.5px]">
+              <strong>{nf.format(selected.size)}</strong> selecionada(s)
               <span className="block max-h-10 overflow-hidden text-[12px] text-[var(--dim)]">
                 {[...selected.values()].map((s) => s.name).join(", ")}
               </span>
@@ -1404,11 +2209,28 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
             <button
               type="button"
               disabled={installMutation.isPending}
-              onClick={() => installMutation.mutate([...selected.keys()])}
+              onClick={() => beginInstall([...selected.values()], true)}
               className="flex min-h-11 items-center gap-2 rounded-xl bg-[var(--accent)] px-4 text-[14px] font-bold text-white disabled:opacity-50"
             >
               <Icon d={I.download} size={16} />
               {installMutation.isPending ? "Começando…" : "Instalar selecionadas"}
+            </button>
+            <button
+              type="button"
+              disabled={bulkHideMutation.isPending}
+              onClick={() => bulkHideMutation.mutate([...selected.keys()])}
+              aria-label={`Ocultar as ${selected.size} skills selecionadas da lista`}
+              className="flex min-h-11 items-center gap-2 rounded-xl bg-white/10 px-4 text-[13.5px] font-semibold text-[var(--text)] transition hover:bg-white/15 disabled:opacity-50"
+            >
+              <Icon d={I.eyeOff} size={15} />
+              {bulkHideMutation.isPending ? "Ocultando…" : "Ocultar selecionadas"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelected(new Map())}
+              className="flex min-h-11 items-center rounded-xl px-3 text-[13.5px] font-semibold text-[var(--dim)] transition hover:text-[var(--text)]"
+            >
+              Limpar seleção
             </button>
           </div>
         </div>
@@ -1434,13 +2256,14 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
               São <strong className="text-[var(--text)]">{nf.format(confirmCategory.installable)}</strong>{" "}
               skills ainda não instaladas nesta categoria. A instalação começa neste clique e
               roda uma por uma, em lotes, pelo mesmo caminho do botão Instalar de cada card —
-              com progresso real no painel da categoria e estado por skill.
+              com o andamento no painel único de instalações (botão violeta no topo), onde a
+              categoria aparece numa linha de resumo.
             </p>
             <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--dim)]">
               Já instaladas, ocultas e bloqueadas do catálogo são puladas e aparecem no resumo
               final, com o motivo. As que travarem na verificação de segurança ficam bloqueadas
               aguardando a sua autorização — nada é instalado à força. Dá para cancelar a fila
-              a qualquer momento no painel.
+              a qualquer momento nesse painel.
             </p>
             <div className="mt-5 flex gap-2.5">
               <button
@@ -1464,14 +2287,75 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
         </div>
       )}
 
+      {/* Lista de atalhos de teclado (tecla "?") */}
+      {showShortcuts && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Atalhos de teclado"
+          onClick={() => setShowShortcuts(false)}
+        >
+          <div
+            className="glass-strong max-h-[85vh] w-full max-w-md overflow-y-auto rounded-t-3xl p-5 sm:rounded-3xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="text-[17px] font-bold">Atalhos de teclado</h2>
+            <ul className="mt-3 space-y-2.5 text-[13.5px] leading-relaxed text-[var(--dim)]">
+              <li>
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">/</kbd>{" "}
+                — focar a busca
+              </li>
+              <li>
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">↑</kbd>{" "}
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">↓</kbd>{" "}
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">←</kbd>{" "}
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">→</kbd>{" "}
+                — mover o foco entre os cards
+              </li>
+              <li>
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">Enter</kbd>{" "}
+                — abrir os detalhes do card focado
+              </li>
+              <li>
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">Esc</kbd>{" "}
+                — fechar detalhe/painel e limpar a busca
+              </li>
+              <li>
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">I</kbd>{" "}
+                — instalar as selecionadas
+              </li>
+              <li>
+                <kbd className="mono rounded bg-white/10 px-1.5 py-0.5 text-[12px] text-[var(--text)]">?</kbd>{" "}
+                — abrir esta lista
+              </li>
+            </ul>
+            <p className="mt-3 text-[12.5px] leading-relaxed text-[var(--dim)]">
+              Os atalhos não funcionam enquanto você está digitando na busca
+              ou num campo — só o Esc.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowShortcuts(false)}
+              className="mt-4 min-h-11 w-full rounded-xl bg-white/10 text-[14px] font-bold"
+            >
+              Fechar
+            </button>
+          </div>
+        </div>
+      )}
+
       {detailId != null && (
         <SkillDetailModal
           id={detailId}
           onClose={() => setDetailId(null)}
-          onInstall={(id) => installMutation.mutate([id])}
+          onInstall={(id) => {
+            const it = (catalog.data?.items ?? []).find((i) => i.id === id);
+            beginInstall([{ id, name: it?.name ?? "" }]);
+          }}
           installing={installMutation.isPending}
           onAuthorize={(jobId, name) => authorizeMutation.mutate({ jobId, name })}
-          authorizing={authorizeMutation.isPending}
+          authorizingIds={authorizingIds}
           onToggleHidden={(item) =>
             hiddenMutation.mutate({ id: item.id, hidden: !item.hidden, name: item.name })
           }
@@ -1490,9 +2374,10 @@ function CatalogPage({ onGoInstalled }: { onGoInstalled: () => void }) {
 function CatalogCard({
   item,
   selected,
+  starting,
+  startError,
   onToggleSelect,
   onInstall,
-  installing,
   onAuthorize,
   authorizing,
   onToggleHidden,
@@ -1501,9 +2386,10 @@ function CatalogCard({
 }: {
   item: CatalogItem;
   selected: boolean;
+  starting: boolean;
+  startError: string | null;
   onToggleSelect: () => void;
   onInstall: () => void;
-  installing: boolean;
   onAuthorize: () => void;
   authorizing: boolean;
   onToggleHidden: () => void;
@@ -1516,6 +2402,8 @@ function CatalogCard({
 
   return (
     <article
+      data-card-id={item.id}
+      tabIndex={0}
       className={`glass flex flex-col rounded-2xl p-4 transition ${
         selected ? "border-[var(--accent)] shadow-[0_0_0_1px_var(--accent)]" : ""
       }`}
@@ -1528,7 +2416,7 @@ function CatalogCard({
               type="checkbox"
               checked={selected}
               onChange={onToggleSelect}
-              className="h-5 w-5 accent-[#4da3ff]"
+              className="h-5 w-5 accent-[#8b5cf6]"
             />
           </label>
         ) : (
@@ -1555,7 +2443,15 @@ function CatalogCard({
         {item.hidden && <Badge tone="gray">Oculta</Badge>}
         {item.neededBy && <Badge tone="amber">★ Recomendada — falta para {item.neededBy}</Badge>}
         {blocked && <Badge tone="red">Bloqueada</Badge>}
-        {item.jobStatus === "queued" && <Badge tone="blue">Aguardando instalação</Badge>}
+        {item.jobStatus === "queued" && (
+          <Badge tone="blue">
+            Aguardando instalação
+            {item.jobQueuePosition != null
+              ? ` · ${item.jobQueuePosition}º na fila`
+              : ""}
+          </Badge>
+        )}
+        {starting && <Badge tone="blue">Na fila</Badge>}
         {item.jobStatus === "installing" && (
           <Badge tone="blue">Instalando{item.jobStep ? ` — ${item.jobStep}` : ""}</Badge>
         )}
@@ -1575,19 +2471,9 @@ function CatalogCard({
         </p>
       )}
       {!blocked && inProgress && item.jobProgress != null && (
-        <div
-          className="progress-track mt-2.5 h-1.5 rounded-full"
-          role="progressbar"
-          aria-label={`Progresso da instalação de ${item.name}`}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={item.jobProgress}
-        >
-          <div
-            className="progress-fill h-full rounded-full bg-sky-400"
-            style={{ width: `${item.jobProgress}%` }}
-          />
-        </div>
+        <p className="mono mt-2.5 text-[12.5px] font-bold text-violet-300">
+          {item.jobProgress}%
+        </p>
       )}
       {!blocked && item.jobNote && (item.jobStatus === "blocked" || item.jobStatus === "failed") && (
         <p className="mt-2.5 rounded-lg bg-white/6 px-2.5 py-2 text-[12px] leading-relaxed text-[var(--dim)]">
@@ -1607,6 +2493,12 @@ function CatalogCard({
         </p>
       )}
 
+      {startError && (
+        <p className="mt-2.5 rounded-lg bg-red-400/10 px-2.5 py-2 text-[12px] leading-relaxed text-red-200">
+          A instalação não começou: {startError}
+        </p>
+      )}
+
       <div className="mt-3.5 flex items-stretch gap-2">
         <div className="min-w-0 flex-1">
         {item.installed ? (
@@ -1619,11 +2511,16 @@ function CatalogCard({
             Instalação não recomendada
           </p>
         ) : inProgress ? (
-          <p className="flex min-h-10 items-center gap-2 text-[13px] font-semibold text-sky-300">
+          <p className="flex min-h-10 items-center gap-2 text-[13px] font-semibold text-violet-300">
             <Icon d={I.clock} size={15} />
             {item.jobStatus === "queued"
-              ? "Aguardando instalação…"
+              ? `Aguardando instalação${item.jobQueuePosition != null ? ` · ${item.jobQueuePosition}º na fila` : "…"}`
               : `Instalando${item.jobStep ? ` — ${item.jobStep}` : ""}${item.jobProgress != null ? ` · ${item.jobProgress}%` : "…"}`}
+          </p>
+        ) : starting ? (
+          <p className="flex min-h-10 items-center gap-2 text-[13px] font-semibold text-violet-300">
+            <Icon d={I.clock} size={15} />
+            Iniciando…
           </p>
         ) : item.canAuthorize ? (
           <AuthorizeInstallButton
@@ -1635,9 +2532,10 @@ function CatalogCard({
         ) : (
           <button
             type="button"
+            onPointerDown={onInstall}
             onClick={onInstall}
-            disabled={installing}
-            className="flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] text-[13.5px] font-bold text-white transition hover:brightness-110 disabled:opacity-50"
+            aria-label={`Instalar ${item.name}`}
+            className="flex min-h-10 w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] text-[13.5px] font-bold text-white transition hover:brightness-110"
           >
             <Icon d={I.download} size={15} />
             Instalar
@@ -1669,7 +2567,7 @@ function SkillDetailModal({
   onInstall,
   installing,
   onAuthorize,
-  authorizing,
+  authorizingIds,
   onToggleHidden,
   hiding,
   onGoInstalled,
@@ -1679,7 +2577,7 @@ function SkillDetailModal({
   onInstall: (id: number) => void;
   installing: boolean;
   onAuthorize: (jobId: number, name: string) => void;
-  authorizing: boolean;
+  authorizingIds: ReadonlySet<number>;
   onToggleHidden: (item: CatalogItem) => void;
   hiding: boolean;
   onGoInstalled: () => void;
@@ -1731,7 +2629,14 @@ function SkillDetailModal({
               {item.installed && <Badge tone="green">Já instalada</Badge>}
               {item.neededBy && <Badge tone="amber">★ Recomendada</Badge>}
               {blocked && <Badge tone="red">Bloqueada</Badge>}
-              {item.jobStatus === "queued" && <Badge tone="blue">Aguardando instalação</Badge>}
+              {item.jobStatus === "queued" && (
+                <Badge tone="blue">
+                  Aguardando instalação
+                  {item.jobQueuePosition != null
+                    ? ` · ${item.jobQueuePosition}º na fila`
+                    : ""}
+                </Badge>
+              )}
               {item.jobStatus === "installing" && (
                 <Badge tone="blue">Instalando{item.jobStep ? ` — ${item.jobStep}` : ""}</Badge>
               )}
@@ -1804,7 +2709,7 @@ function SkillDetailModal({
               </p>
             )}
             {detail.data?.caveat && (
-              <p className="mt-4 rounded-xl bg-amber-400/10 px-3.5 py-3 text-[13px] leading-relaxed text-amber-200">
+              <p className="mt-4 rounded-xl bg-violet-400/10 px-3.5 py-3 text-[13px] leading-relaxed text-violet-200">
                 <strong>Ressalva da instalação atual:</strong> {detail.data.caveat}
               </p>
             )}
@@ -1836,16 +2741,16 @@ function SkillDetailModal({
                   Esta skill não deve ser instalada — veja o motivo acima.
                 </p>
               ) : inProgress ? (
-                <p className="text-center text-[13.5px] font-semibold text-sky-300">
+                <p className="text-center text-[13.5px] font-semibold text-violet-300">
                   {item.jobStatus === "installing"
-                    ? "Instalando agora — acompanhe as etapas na barra de progresso no topo."
+                    ? "Instalando agora — acompanhe as etapas no painel de instalações ao vivo (botão violeta no topo)."
                     : "Aguardando instalação — começa em instantes, sem precisar de aprovação."}
                 </p>
               ) : item.canAuthorize && item.jobId != null ? (
                 <div>
                   <AuthorizeInstallButton
                     skillName={item.name}
-                    authorizing={authorizing}
+                    authorizing={authorizingIds.has(item.jobId)}
                     full
                     onAuthorize={() => {
                       onAuthorize(item.jobId!, item.name);
@@ -1864,6 +2769,10 @@ function SkillDetailModal({
                 <button
                   type="button"
                   disabled={installing}
+                  onPointerDown={() => {
+                    onInstall(item.id);
+                    onClose();
+                  }}
                   onClick={() => {
                     onInstall(item.id);
                     onClose();
@@ -1888,8 +2797,9 @@ function SkillDetailModal({
               </button>
               <p className="mt-3 text-center text-[12px] leading-relaxed text-[var(--dim)]">
                 Clicar em Instalar instala de verdade, na hora: o Muse baixa os arquivos da skill,
-                copia para a pasta de skills e confere o resultado — a barra de progresso no topo
-                mostra cada etapa até chegar em 100%, sem pedir aprovação no meio do caminho.
+                copia para a pasta de skills e confere o resultado — o painel de instalações ao
+                vivo (botão violeta no topo) mostra cada etapa até chegar em 100%, sem pedir
+                aprovação no meio do caminho.
                 Ocultar só tira a skill desta lista — não desinstala nada.
               </p>
             </div>
@@ -1925,6 +2835,7 @@ function AppDesignSpotlight() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["installed"] });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
     },
   });
   const item = (all.data?.items ?? []).find((i) => i.folder === "apple_design");
@@ -1932,10 +2843,10 @@ function AppDesignSpotlight() {
   const auto = item.mode === "auto";
 
   return (
-    <div className="glass mb-4 rounded-2xl border-sky-300/25 p-4 sm:p-5">
+    <div className="glass mb-4 rounded-2xl border-violet-300/25 p-4 sm:p-5">
       <div className="flex flex-wrap items-start gap-3">
         <div className="min-w-0 flex-1">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-sky-300">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-violet-300">
             Design de apps em destaque
           </p>
           <h2 className="mono mt-1 break-words text-[17px] font-bold leading-snug">
@@ -1948,7 +2859,7 @@ function AppDesignSpotlight() {
           )}
         </div>
         {auto ? (
-          <Badge tone="green">Automática</Badge>
+          <Badge tone="blue">Automática</Badge>
         ) : (
           <Badge tone="gray">Manual</Badge>
         )}
@@ -1963,7 +2874,7 @@ function AppDesignSpotlight() {
       </p>
       <div className="mt-3.5 flex flex-wrap items-center gap-3">
         {auto ? (
-          <p className="flex items-center gap-2 text-[13.5px] font-semibold text-emerald-300">
+          <p className="flex items-center gap-2 text-[13.5px] font-semibold text-violet-300">
             <Icon d={I.check} size={15} />
             Está Automática — o Muse pode pegá-la sozinho conforme o seu pedido.
           </p>
@@ -1973,7 +2884,7 @@ function AppDesignSpotlight() {
               type="button"
               disabled={modeMutation.isPending}
               onClick={() => modeMutation.mutate({ folder: item.folder, mode: "auto" })}
-              className="flex min-h-10 items-center gap-2 rounded-xl bg-emerald-500 px-4 text-[13.5px] font-bold text-white disabled:opacity-50"
+              className="flex min-h-10 items-center gap-2 rounded-xl bg-[var(--accent)] px-4 text-[13.5px] font-bold text-[var(--on-accent)] disabled:opacity-50"
             >
               <Icon d={I.zap} size={15} />
               {modeMutation.isPending ? "Ativando…" : "Tornar Automática"}
@@ -2020,7 +2931,7 @@ function ModeToggle({
         disabled={disabled}
         onClick={() => onChange("auto")}
         className={`flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-bold transition disabled:opacity-50 ${
-          auto ? "bg-emerald-500 text-white shadow" : "text-[var(--dim)] hover:text-[var(--text)]"
+          auto ? "bg-[var(--accent)] text-[var(--on-accent)] shadow" : "text-[var(--dim)] hover:text-[var(--text)]"
         }`}
       >
         <Icon d={I.zap} size={13} />
@@ -2042,25 +2953,95 @@ function ModeToggle({
   );
 }
 
+function loadInstalledPersisted(): {
+  searchInput: string;
+  mode: "all" | "auto" | "manual";
+  source: "all" | "awesome" | "outras";
+  page: number;
+} {
+  const fallback = {
+    searchInput: "",
+    mode: "all" as const,
+    source: "all" as const,
+    page: 1,
+  };
+  try {
+    const raw = window.localStorage.getItem("ghost-toolbox:installed:v1");
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as {
+      searchInput?: unknown;
+      mode?: unknown;
+      source?: unknown;
+      page?: unknown;
+    };
+    return {
+      searchInput:
+        typeof parsed.searchInput === "string" ? parsed.searchInput : "",
+      mode:
+        parsed.mode === "auto" || parsed.mode === "manual"
+          ? parsed.mode
+          : "all",
+      source:
+        parsed.source === "awesome" || parsed.source === "outras"
+          ? parsed.source
+          : "all",
+      page:
+        typeof parsed.page === "number" && parsed.page >= 1
+          ? Math.floor(parsed.page)
+          : 1,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 function InstalledPage() {
   const queryClient = useQueryClient();
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const [modeFilter, setModeFilter] = useState<"all" | "auto" | "manual">("all");
-  const [sourceFilter, setSourceFilter] = useState<"all" | "awesome" | "outras">("all");
-  const [page, setPage] = useState(1);
+  const [instPersisted] = useState(() => loadInstalledPersisted());
+  const [searchInput, setSearchInput] = useState(instPersisted.searchInput);
+  const [search, setSearch] = useState(instPersisted.searchInput.trim());
+  const [modeFilter, setModeFilter] = useState<"all" | "auto" | "manual">(
+    instPersisted.mode,
+  );
+  const [sourceFilter, setSourceFilter] = useState<
+    "all" | "awesome" | "outras"
+  >(instPersisted.source);
+  const [page, setPage] = useState(instPersisted.page);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState<string[] | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Debounce da busca das instaladas — primeira execução pulada para
+  // não resetar a página restaurada do localStorage.
+  const instSearchMountRef = useRef(true);
   useEffect(() => {
+    if (instSearchMountRef.current) {
+      instSearchMountRef.current = false;
+      return;
+    }
     const t = setTimeout(() => {
       setSearch(searchInput.trim());
       setPage(1);
     }, 300);
     return () => clearTimeout(t);
   }, [searchInput]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "ghost-toolbox:installed:v1",
+        JSON.stringify({
+          searchInput,
+          mode: modeFilter,
+          source: sourceFilter,
+          page,
+        }),
+      );
+    } catch {
+      /* sem localStorage: a página só não lembra os filtros */
+    }
+  }, [searchInput, modeFilter, sourceFilter, page]);
 
   useEffect(() => () => {
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
@@ -2101,6 +3082,7 @@ function InstalledPage() {
       );
       void queryClient.invalidateQueries({ queryKey: ["installed"] });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
     },
     onError: (err) => showNotice(`Não foi possível trocar o modo: ${err.message}`),
   });
@@ -2112,7 +3094,7 @@ function InstalledPage() {
       if (res.queued.length) {
         parts.push(
           res.taskStarted
-            ? `Remoção de ${res.queued.length} skill(s) começou agora — acompanhe na barra de progresso no topo.`
+            ? `Remoção de ${res.queued.length} skill(s) começou agora — acompanhe no painel de instalações ao vivo (botão violeta no topo).`
             : `Não foi possível iniciar a remoção de ${res.queued.length} skill(s) agora — tente de novo.`,
         );
       }
@@ -2123,6 +3105,7 @@ function InstalledPage() {
       void queryClient.invalidateQueries({ queryKey: ["installed"] });
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
       void queryClient.invalidateQueries({ queryKey: ["overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["install-panel"] });
     },
     onError: (err) => showNotice(`Não foi possível pedir a desinstalação: ${err.message}`),
   });
@@ -2224,7 +3207,7 @@ function InstalledPage() {
             )}
           </div>
           <p className="text-[12.5px] leading-relaxed text-[var(--dim)]">
-            <strong className="text-emerald-300">Automática</strong> — o Muse pega a skill sozinho
+            <strong className="text-violet-300">Automática</strong> — o Muse pega a skill sozinho
             conforme o seu prompt (roteamento pelo skill_router).{" "}
             <strong className="text-[var(--text)]">Manual</strong> — a skill só entra quando você
             nomeá-la. A troca fica salva aqui.
@@ -2324,7 +3307,7 @@ function InstalledPage() {
                   </p>
                 )}
                 {item.caveat && (
-                  <p className="mt-2 rounded-lg bg-amber-400/10 px-2.5 py-2 text-[12px] leading-relaxed text-amber-200">
+                  <p className="mt-2 rounded-lg bg-violet-400/10 px-2.5 py-2 text-[12px] leading-relaxed text-violet-200">
                     {item.caveat}
                   </p>
                 )}
@@ -2344,7 +3327,7 @@ function InstalledPage() {
 
                 <div className="mt-3">
                   {removing ? (
-                    <p className="flex min-h-10 items-center gap-2 text-[13px] font-semibold text-amber-300">
+                    <p className="flex min-h-10 items-center gap-2 text-[13px] font-semibold text-violet-300">
                       <Icon d={I.clock} size={15} />
                       {item.uninstallStatus === "queued" ? "Aguardando remoção…" : "Removendo a pasta…"}
                     </p>
