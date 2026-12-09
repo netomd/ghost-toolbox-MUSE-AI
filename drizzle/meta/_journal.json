@@ -57,6 +57,13 @@
       "when": 1796661225110,
       "tag": "0008_add_category_install_runs",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796778199468,
+      "tag": "0009_add_detection_state",
+      "breakpoints": true
     }
   ]
 }

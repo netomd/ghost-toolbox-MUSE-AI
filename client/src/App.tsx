@@ -821,6 +821,71 @@ export function App() {
       (query.state.data?.activeJobs ?? 0) > 0 ? 5000 : false,
   });
 
+  // Detecção de skills já instaladas neste perfil (2026-12-08): o estado
+  // vem do banco (getDetectionStatus). Na PRIMEIRA abertura (status
+  // "never"), o app dispara a detecção sozinho, uma vez — a varredura só
+  // marca o que já existe em ~/workspace/custom-skills/, sem instalar,
+  // desinstalar ou baixar nada. Depois, o botão "Detectar instaladas" da
+  // faixa de resumo roda de novo quando o dono quiser. Enquanto roda,
+  // esta consulta acompanha de 3 em 3s até o resumo chegar.
+  const detection = useQuery({
+    queryKey: ["detection"],
+    queryFn: () => api.getDetectionStatus({}),
+    refetchInterval: (query) =>
+      query.state.data?.status === "running" ? 3000 : false,
+  });
+  const [detecting, setDetecting] = useState(false);
+  const detectingRef = useRef(false);
+  const [detectionNotice, setDetectionNotice] = useState<string | null>(null);
+
+  const runDetection = async (automatic: boolean) => {
+    if (detectingRef.current) return;
+    detectingRef.current = true;
+    setDetecting(true);
+    try {
+      const res = await callWithBusyRetry(
+        async () => await api.detectInstalled({}),
+        () => {
+          if (!automatic) {
+            setDetectionNotice(
+              "O app está ocupado agora — a detecção entrou na fila e tenta de novo sozinha.",
+            );
+          }
+        },
+      );
+      if (res.started || res.alreadyRunning) {
+        setDetectionNotice(null);
+      } else {
+        setDetectionNotice(
+          "Não foi possível iniciar a detecção agora. Toque em “Detectar instaladas” para tentar de novo.",
+        );
+      }
+      void queryClient.invalidateQueries({ queryKey: ["detection"] });
+    } catch (err) {
+      if (!automatic) {
+        setDetectionNotice(
+          `Não foi possível iniciar a detecção: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } finally {
+      detectingRef.current = false;
+      setDetecting(false);
+    }
+  };
+
+  // Primeira abertura neste perfil: dispara a detecção uma única vez,
+  // assim que o status chega do servidor dizendo que ela nunca rodou.
+  const autoDetectTriedRef = useRef(false);
+  useEffect(() => {
+    if (autoDetectTriedRef.current) return;
+    if (detection.data?.status === "never") {
+      autoDetectTriedRef.current = true;
+      void runDetection(true);
+    }
+    // runDetection é estável o bastante para esta finalidade (guarda por ref).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detection.data?.status]);
+
   // Painel de instalações ao vivo: TODOS os jobs ativos (sem a janela dos
   // 30 recentes do listJobs), o progresso geral da pílula do cabeçalho e
   // os últimos concluídos/bloqueados. Polling de 2s só com o painel
@@ -1100,6 +1165,74 @@ export function App() {
           </div>
         </div>
       </header>
+
+      {/* Faixa da detecção de instaladas: resumo da última varredura do
+          perfil + botão para rodar de novo. A detecção só marca o que já
+          existe em ~/workspace/custom-skills/ — não instala nem remove
+          nada. Some apenas enquanto o status nem carregou. */}
+      {detection.data && (
+        <div className="mx-auto w-full max-w-[1440px] px-3 pt-3 sm:px-5">
+          <div
+            className="glass flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl px-4 py-2.5 text-[13px]"
+            role="status"
+          >
+            {detection.data.status === "running" || detecting ? (
+              <span className="inline-flex items-center gap-2 text-violet-300">
+                <Icon d={I.search} size={14} />
+                Detectando as skills já instaladas no seu perfil…
+              </span>
+            ) : detection.data.status === "done" ? (
+              <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="inline-flex items-center gap-2 font-semibold text-emerald-300">
+                  <Icon d={I.check} size={14} />
+                  {nf.format(detection.data.detectedCount ?? 0)}{" "}
+                  {(detection.data.detectedCount ?? 0) === 1
+                    ? "skill já instalada detectada"
+                    : "skills já instaladas detectadas"}{" "}
+                  no seu perfil
+                </span>
+                {(detection.data.outsideCatalogCount ?? 0) > 0 && (
+                  <span className="text-[var(--dim)]">
+                    · mais {nf.format(detection.data.outsideCatalogCount ?? 0)}{" "}
+                    fora do catálogo, na página Instaladas
+                  </span>
+                )}
+                {detection.data.lastRunAt && (
+                  <span className="text-[var(--dim)]">
+                    · detecção de {formatDateTime(detection.data.lastRunAt)}
+                  </span>
+                )}
+              </span>
+            ) : detection.data.status === "failed" ? (
+              <span className="inline-flex items-center gap-2 text-red-300">
+                <Icon d={I.alert} size={14} />
+                {detection.data.note ??
+                  "A última detecção não terminou. Toque em Detectar instaladas para tentar de novo."}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-2 text-[var(--dim)]">
+                <Icon d={I.search} size={14} />
+                Procurando as skills que você já tem instaladas neste perfil…
+              </span>
+            )}
+            {detectionNotice && (
+              <span className="text-red-300">{detectionNotice}</span>
+            )}
+            <button
+              type="button"
+              onClick={() => void runDetection(false)}
+              disabled={detecting || detection.data.status === "running"}
+              aria-label="Detectar instaladas: varrer de novo as pastas de skills deste perfil e marcar no catálogo o que já está instalado"
+              className="ml-auto inline-flex min-h-8 items-center gap-2 rounded-lg bg-white/6 px-3 text-[12.5px] font-semibold text-[var(--text)] ring-1 ring-white/12 transition hover:bg-white/10 disabled:cursor-wait disabled:opacity-60"
+            >
+              <Icon d={I.search} size={13} />
+              {detecting || detection.data.status === "running"
+                ? "Detectando…"
+                : "Detectar instaladas"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {panelOpen &&
         (panel.data ? (

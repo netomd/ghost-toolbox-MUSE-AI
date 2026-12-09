@@ -105,6 +105,30 @@ export const categoryInstallItems = sqliteTable("category_install_items", {
     .$defaultFn(() => new Date()),
 });
 
+// Detecção de skills já instaladas (2026-12-08): linha única (id = 1) com
+// o estado da varredura de ~/workspace/custom-skills/ — roda uma vez na
+// primeira abertura do app num perfil e de novo quando o dono toca em
+// "Detectar instaladas". A detecção só MARCA o que já existe no perfil
+// (catálogo installed + installedFolder e linhas em installed_skills);
+// nunca instala, desinstala ou baixa nada. O seed continua limpo: quem
+// clona o app começa com status "never" e a detecção preenche o estado
+// localmente, no perfil de quem abriu.
+export const detectionState = sqliteTable("detection_state", {
+  id: integer("id").primaryKey(),
+  status: text("status", { enum: ["never", "running", "done", "failed"] })
+    .notNull()
+    .default("never"),
+  // Skills do catálogo marcadas como instaladas na última detecção.
+  detectedCount: integer("detected_count"),
+  // Pastas com SKILL.md encontradas em ~/workspace/custom-skills/.
+  foldersScanned: integer("folders_scanned"),
+  // Dessas, quantas não têm entrada no catálogo (entram em Instaladas
+  // como "outras" — ex.: as camadas always-on locais).
+  outsideCatalogCount: integer("outside_catalog_count"),
+  lastRunAt: integer("last_run_at", { mode: "timestamp_ms" }),
+  note: text("note"),
+});
+
 export const jobs = sqliteTable("jobs", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   kind: text("kind", { enum: ["install", "uninstall"] }).notNull(),

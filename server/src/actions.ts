@@ -375,6 +375,219 @@ async function ensureSeeded(ctx: Ctx): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Detecção de skills já instaladas (pedido do dono, 2026-12-08)
+//
+// Quem clona o app começa do zero: o seed limpo marca as 3.461 skills
+// como não instaladas. Na PRIMEIRA abertura num perfil, o app detecta o
+// que já existe em ~/workspace/custom-skills/ daquele perfil e marca no
+// catálogo — sem instalar, desinstalar ou baixar nada.
+//
+// Como as ações do Space não leem o sistema de arquivos do workspace
+// (mesmo motivo das instalações), a listagem das pastas é feita por uma
+// tarefa de agente disparada por detectInstalled, que reporta os nomes
+// via reportDetectedInstalled (expectsAction). A aplicação do resultado
+// (casar pasta × catálogo e marcar) é toda aqui, no servidor:
+//
+// - O casamento é pelo nome normalizado (minúsculas, "_" = "-"): o
+//   catálogo usa hífens (apple-design, skill-router) e várias pastas
+//   usam sublinhado (apple_design, skill_router).
+// - Skill do catálogo encontrada: installed = true + installedFolder, e
+//   ganha linha em installed_skills (source "awesome") se ainda não tem.
+// - Pasta sem entrada no catálogo: ganha linha em installed_skills como
+//   "outras" — é assim que as camadas always-on locais
+//   (conversation_size_guard, max_capacity, character_sheet_lock, que
+//   não estão no Awesome) aparecem em Instaladas.
+// - Modo padrão das linhas CRIADAS pela detecção: Manual, exceto as
+//   camadas always-on, que já nascem Automáticas. Linhas que já existem
+//   em installed_skills NÃO têm o modo mexido — o modo é escolha do dono.
+// - Skills de sistema (/opt/muse/skills/) NUNCA entram: a tarefa só
+//   lista ~/workspace/custom-skills/ e elas seguem só como referência.
+// - A detecção é aditiva: pasta que sumiu do disco não desmarca nada
+//   (desmarcar é trabalho da desinstalação, com confirmação do dono).
+// ---------------------------------------------------------------------------
+
+/** Chave de casamento pasta × catálogo: minúsculas e "_" tratado como "-". */
+function normalizeSkillKey(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+// Camadas always-on: quando a detecção as encontra no perfil, a linha de
+// Instaladas já nasce Automática (as demais nascem Manuais). Lista das
+// camadas documentadas (skill_router, conversation_size_guard,
+// max_capacity, character_sheet_lock e as 8 de prospecção 01–08),
+// unida às pastas que o próprio seed marca com defaultMode "auto"
+// (inclui apple_design, Automática por decisão do dono em 2026-12-07).
+const ALWAYS_AUTO_KEYS: ReadonlySet<string> = (() => {
+  const keys = new Set<string>([
+    "skill-router",
+    "conversation-size-guard",
+    "max-capacity",
+    "character-sheet-lock",
+    "01-prospeccao-fria",
+    "02-pesquisa-de-lead",
+    "03-negociacao-whatsapp",
+    "04-quebra-de-objecoes",
+    "05-follow-up-e-reconquista",
+    "06-lista-negra-e-governanca",
+    "07-psicologia-por-perfil",
+    "08-arquitetura-operacao-24-7",
+  ]);
+  for (const row of SEED.installed) {
+    if (row.defaultMode === "auto") keys.add(normalizeSkillKey(row.folder));
+  }
+  return keys;
+})();
+
+type DetectionRow = typeof schema.detectionState.$inferSelect;
+
+/** Lê (criando se preciso) a linha única do estado da detecção. */
+async function ensureDetectionRow(ctx: Ctx): Promise<DetectionRow> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.detectionState)
+    .where(eq(schema.detectionState.id, 1))
+    .limit(1);
+  const existing = rows[0];
+  if (existing) return existing;
+  const fresh: DetectionRow = {
+    id: 1,
+    status: "never",
+    detectedCount: null,
+    foldersScanned: null,
+    outsideCatalogCount: null,
+    lastRunAt: null,
+    note: null,
+  };
+  await db
+    .insert(schema.detectionState)
+    .values(fresh)
+    .onConflictDoNothing();
+  return fresh;
+}
+
+/**
+ * Aplica o resultado de uma varredura: casa cada pasta reportada com o
+ * catálogo (nome normalizado) e marca o que já existe no perfil. Só
+ * marca — não instala, não desinstala, não baixa nada. Devolve os
+ * contadores do resumo mostrado no app.
+ */
+async function applyDetection(
+  ctx: Ctx,
+  foldersRaw: string[],
+): Promise<{
+  detectedCount: number;
+  foldersScanned: number;
+  outsideCatalogCount: number;
+}> {
+  const db = ctx.db<typeof schema>();
+
+  // Deduplica pela chave normalizada, guardando o nome real da pasta.
+  const seen = new Set<string>();
+  const folders: { folder: string; key: string }[] = [];
+  for (const raw of foldersRaw) {
+    const folder = raw.trim();
+    if (!folder) continue;
+    const key = normalizeSkillKey(folder);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    folders.push({ folder, key });
+  }
+
+  const catalog = await db.select().from(schema.catalogSkills);
+  const byKey = new Map<string, CatalogRow[]>();
+  for (const row of catalog) {
+    const key = normalizeSkillKey(row.name);
+    const arr = byKey.get(key);
+    if (arr) arr.push(row);
+    else byKey.set(key, [row]);
+  }
+  const installedRows = await db
+    .select({ folder: schema.installedSkills.folder })
+    .from(schema.installedSkills);
+  const existingFolders = new Set(installedRows.map((r) => r.folder));
+  const existingKeys = new Set(
+    installedRows.map((r) => normalizeSkillKey(r.folder)),
+  );
+
+  const statements: BatchItem<"sqlite">[] = [];
+  let detectedCount = 0;
+  let outsideCatalogCount = 0;
+  for (const { folder, key } of folders) {
+    const matches = byKey.get(key) ?? [];
+    const mode: "auto" | "manual" = ALWAYS_AUTO_KEYS.has(key)
+      ? "auto"
+      : "manual";
+    if (matches.length > 0) {
+      detectedCount += 1;
+      const first = matches[0];
+      if (!first) continue;
+      // Todas as entradas do catálogo com este nome ganham o selo
+      // (o catálogo tem nomes repetidos — mesmo comportamento do
+      // reportJobResult ao instalar).
+      for (const row of matches) {
+        if (!row.installed || row.installedFolder !== folder) {
+          statements.push(
+            db
+              .update(schema.catalogSkills)
+              .set({ installed: true, installedFolder: folder })
+              .where(eq(schema.catalogSkills.id, row.id)),
+          );
+        }
+      }
+      if (!existingFolders.has(folder) && !existingKeys.has(key)) {
+        statements.push(
+          db.insert(schema.installedSkills).values({
+            folder,
+            category: first.category,
+            description: first.description,
+            source: "awesome",
+            catalogName: first.name,
+            caveat: null,
+            mode,
+          }),
+        );
+        existingFolders.add(folder);
+        existingKeys.add(key);
+      }
+    } else {
+      outsideCatalogCount += 1;
+      if (!existingFolders.has(folder) && !existingKeys.has(key)) {
+        statements.push(
+          db.insert(schema.installedSkills).values({
+            folder,
+            category: "outras",
+            description: "",
+            source: "outras",
+            catalogName: null,
+            caveat: null,
+            mode,
+          }),
+        );
+        existingFolders.add(folder);
+        existingKeys.add(key);
+      }
+    }
+  }
+  // Um perfil pode ter milhares de pastas: grava em blocos.
+  for (let i = 0; i < statements.length; i += 400) {
+    const chunk = statements.slice(i, i + 400);
+    const [firstStmt, ...restStmts] = chunk;
+    if (firstStmt) await db.batch([firstStmt, ...restStmts]);
+  }
+  return {
+    detectedCount,
+    foldersScanned: folders.length,
+    outsideCatalogCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Formas de resposta compartilhadas
 // ---------------------------------------------------------------------------
 
@@ -955,6 +1168,148 @@ export const Actions = {
         installedCount: inst[0]?.n ?? 0,
         alreadySeeded: already,
       };
+    },
+  }),
+
+  getDetectionStatus: defineAction({
+    description:
+      "Estado da detecção de skills já instaladas neste perfil: se já rodou, se está rodando agora e o resumo da última varredura (quantas skills do catálogo foram detectadas em ~/workspace/custom-skills/). É o que a tela usa para disparar a detecção automática na primeira abertura e para mostrar o resumo.",
+    request: z.object({}),
+    response: z.object({
+      status: z.enum(["never", "running", "done", "failed"]),
+      hasRun: z.boolean(),
+      detectedCount: z.number().nullable(),
+      foldersScanned: z.number().nullable(),
+      outsideCatalogCount: z.number().nullable(),
+      lastRunAt: z.string().nullable(),
+      note: z.string().nullable(),
+    }),
+    async handler(ctx) {
+      await ensureSeeded(ctx);
+      const row = await ensureDetectionRow(ctx);
+      return {
+        status: row.status,
+        hasRun: row.status !== "never",
+        detectedCount: row.detectedCount,
+        foldersScanned: row.foldersScanned,
+        outsideCatalogCount: row.outsideCatalogCount,
+        lastRunAt: row.lastRunAt ? row.lastRunAt.toISOString() : null,
+        note: row.note,
+      };
+    },
+  }),
+
+  detectInstalled: defineAction({
+    description:
+      "Dispara a detecção de skills já instaladas neste perfil: uma tarefa de agente lista as pastas com SKILL.md em ~/workspace/custom-skills/ (só leitura — nada é instalado, desinstalado ou baixado) e reporta os nomes via reportDetectedInstalled, que marca no catálogo o que já existe. Roda na primeira abertura e de novo quando o dono toca em “Detectar instaladas”. Se uma detecção já estiver em andamento, não dispara outra.",
+    request: z.object({}),
+    response: z.object({
+      started: z.boolean(),
+      alreadyRunning: z.boolean(),
+      status: z.enum(["never", "running", "done", "failed"]),
+    }),
+    async handler(
+      ctx,
+    ): Promise<{
+      started: boolean;
+      alreadyRunning: boolean;
+      status: "never" | "running" | "done" | "failed";
+    }> {
+      await ensureSeeded(ctx);
+      const db = ctx.db<typeof schema>();
+      const state = await ensureDetectionRow(ctx);
+      const now = new Date();
+      // Uma detecção por vez: se a anterior começou há menos de 15 min
+      // e ainda não reportou, ela continua valendo.
+      if (
+        state.status === "running" &&
+        state.lastRunAt &&
+        now.getTime() - state.lastRunAt.getTime() < 15 * 60_000
+      ) {
+        return { started: false, alreadyRunning: true, status: "running" };
+      }
+      await db
+        .update(schema.detectionState)
+        .set({ status: "running", lastRunAt: now, note: null })
+        .where(eq(schema.detectionState.id, 1));
+
+      let taskStarted = false;
+      try {
+        const res = await ctx.agent.spawnTask(
+          [
+            "Detecte as skills que JÁ estão instaladas NESTE perfil do Muse — é uma varredura SOMENTE DE LEITURA para o app Ghost Toolbox. NÃO instale, NÃO desinstale, NÃO baixe, NÃO copie, NÃO mova e NÃO apague absolutamente nada.",
+            "",
+            "O que fazer, exatamente:",
+            "1. Liste os nomes das pastas que existem em ~/workspace/custom-skills/ e que contêm um arquivo SKILL.md dentro — essas são as skills custom já instaladas neste perfil.",
+            "2. NÃO liste nada de /opt/muse/skills/ (skills de sistema do Muse): elas são só referência e NÃO entram nesta detecção.",
+            "3. Com a lista completa, reporte TODOS os nomes de pasta de uma vez pela ação reportDetectedInstalled do Space ghost-toolbox-awesome-skills, no formato { folders: [\"nome-da-pasta-1\", \"nome-da-pasta-2\", ...] } — os nomes exatamente como aparecem no disco, sem alterar maiúsculas, hífens ou sublinhados.",
+            "4. Se a pasta ~/workspace/custom-skills/ não existir ou nenhuma pasta tiver SKILL.md, reporte { folders: [] }.",
+            "",
+            "O app compara os nomes com o catálogo e marca sozinho o que já está instalado — você não precisa conferir nome por nome nem abrir os arquivos das skills.",
+          ].join("\n"),
+          {
+            expectsAction: "reportDetectedInstalled",
+            dedupeKey: `detect-installed:${now.getTime()}`,
+          },
+        );
+        taskStarted = res.ok;
+      } catch {
+        taskStarted = false;
+      }
+      if (!taskStarted) {
+        await db
+          .update(schema.detectionState)
+          .set({
+            status: "failed",
+            note: "Não foi possível iniciar a detecção automática agora. Toque em “Detectar instaladas” para tentar de novo.",
+          })
+          .where(eq(schema.detectionState.id, 1));
+        ctx.invalidateQueries();
+        return { started: false, alreadyRunning: false, status: "failed" };
+      }
+      ctx.invalidateQueries();
+      return { started: true, alreadyRunning: false, status: "running" };
+    },
+  }),
+
+  reportDetectedInstalled: defineAction({
+    description:
+      "A tarefa de detecção reporta os nomes das pastas com SKILL.md encontradas em ~/workspace/custom-skills/ deste perfil. O app casa cada pasta com o catálogo pelo nome normalizado (hífen e sublinhado valem o mesmo), marca as skills do catálogo como instaladas (installed + installedFolder) e popula a lista de Instaladas — Manual por padrão, Automática para as camadas always-on. Pastas fora do catálogo entram como “outras”. Só marca: nada é instalado, desinstalado ou baixado.",
+    request: z.object({
+      folders: z.array(z.string().min(1).max(160)).max(8000),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      detectedCount: z.number(),
+      foldersScanned: z.number(),
+      outsideCatalogCount: z.number(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      detectedCount: number;
+      foldersScanned: number;
+      outsideCatalogCount: number;
+    }> {
+      await ensureSeeded(ctx);
+      await ensureDetectionRow(ctx);
+      const db = ctx.db<typeof schema>();
+      const result = await applyDetection(ctx, args.folders);
+      await db
+        .update(schema.detectionState)
+        .set({
+          status: "done",
+          detectedCount: result.detectedCount,
+          foldersScanned: result.foldersScanned,
+          outsideCatalogCount: result.outsideCatalogCount,
+          lastRunAt: new Date(),
+          note: null,
+        })
+        .where(eq(schema.detectionState.id, 1));
+      ctx.invalidateQueries();
+      return { ok: true, ...result };
     },
   }),
 

@@ -81,6 +81,14 @@ as instaladas — tudo numa tela só, estilo Finder do Mac.**
 | **🗂️ Abas dentro do painel** | Todos / Instalando / Na fila / Bloqueadas / Concluídas. A linha da categoria fica compacta dentro do painel, com Cancelar. |
 | **🔓 Autorizar todas que funciona** | Painel e botão usam a mesma regra para contar, listar e autorizar. Bloqueadas aparecem listadas com nome, motivo e botão individual. Se a tela estiver ocupada, autorizar tenta de novo sozinho com aviso visível, e cada botão mostra só o próprio estado — nada fica preso em "Autorizando...". |
 
+### 🔍 Detecção automática de instaladas na primeira abertura
+
+| Função | Como funciona |
+|---|---|
+| **🔍 Detecta o que você já tem** | Na primeira abertura num perfil, o app faz uma varredura **somente de leitura** das pastas com `SKILL.md` em `~/workspace/custom-skills/` e marca no catálogo cada skill que já existe lá, com o selo "Já instalada". Nada é instalado, desinstalado, baixado, copiado ou apagado — só detectado e marcado. |
+| **📊 Resumo da detecção** | Ao fim, o app mostra quantas skills do catálogo foram detectadas no seu perfil ("X skills já instaladas detectadas"). Skills fora do catálogo entram em Instaladas como "outras". |
+| **🔄 Detectar de novo** | O botão **"Detectar instaladas"** roda a varredura de novo quando você quiser. A detecção é local, por perfil: quem clona o app começa com o seed limpo e detecta as próprias skills na primeira abertura — nada do perfil de ninguém vai para este repositório. |
+
 ---
 
 ## 🔄 Como funciona
@@ -158,7 +166,7 @@ Muse — não é um programa que abre com duplo clique fora do Muse.
 ghost-toolbox-awesome-skills/
   client/        React (App.tsx, api.ts, theme.css)
   server/src/    actions.ts, schema.ts, data/seed-data.ts (catálogo limpo)
-  drizzle/       migrations 0001–0008 (0007 autorização, 0008 fila de categoria)
+  drizzle/       migrations 0001–0009 (0007 autorização, 0008 fila de categoria, 0009 estado da detecção)
   space.json     slug: ghost-toolbox-awesome-skills
   package.json / bun.lock / bunfig.toml
 ```
