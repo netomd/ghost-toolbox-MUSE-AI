@@ -43,7 +43,9 @@ as instaladas — tudo numa tela só, estilo Finder do Mac.**
 
 ---
 
-## ✨ O que tem nesta versão (v6)
+## ✨ O que tem nesta versão (Ghost Toolbox 2.0)
+
+### Da v6 — a base
 
 | Função | Como funciona |
 |---|---|
@@ -52,6 +54,32 @@ as instaladas — tudo numa tela só, estilo Finder do Mac.**
 | **📄 Instaladas paginada** | A página Instaladas carrega 48 por vez (antes eram todas de uma vez). |
 | **🌐 Tradução em segundo plano** | As listas respondem na hora com o banco; a tradução pt-BR dos itens visíveis acontece em segundo plano e fica salva. Nada trava a abertura do app esperando tradução. |
 | **⚡ Abertura rápida** | 24 cards por página, trechos curtos nas grades (a descrição completa só abre no detalhe) e contadores de categoria em cache. |
+
+### v12 — paleta grafite + violeta
+
+| Função | Como funciona |
+|---|---|
+| **🎨 Grafite + violeta elétrico** | Base escura grafite `#131318`, acento violeta elétrico `#8b5cf6`. Verde só para instalada/concluída. |
+| **🔓 Autorizar todas** | Um botão no painel autoriza todas as bloqueadas aguardando autorização de uma vez, cada uma com revisão do conteúdo antes de instalar. Conteúdo inseguro de verdade continua bloqueado com o motivo — autorizar não é passe livre. |
+
+### v13 — dinâmico e prático (Top 5)
+
+| Função | Como funciona |
+|---|---|
+| **⚡ Instalar responde na hora** | No clique o botão já vira "Iniciando…" e o card ganha o selo "Na fila", sem esperar o próximo ciclo de atualização. Se falhar, volta a "Instalar" com o motivo. |
+| **🧠 O app lembra onde você estava** | Busca, filtros, categoria, página, aba e seleção persistem ao recarregar e ao voltar (salvos no navegador e na URL). |
+| **🔄 Atualização inteligente** | Enquanto há instalação ativa, o painel atualiza a cada 2s; parado, não fica consultando à toa. A grade não é refeita durante a instalação — sem perder scroll nem seleção. |
+| **⌨️ Atalhos de teclado** | `/` foca a busca, setas navegam entre os cards, Enter abre o detalhe, Esc fecha painéis e limpa a busca, `I` instala a seleção, `?` lista os atalhos. |
+| **✅ Selecionar todas do filtro + barra de lote** | "Selecionar página" e "Selecionar todas do filtro (N)", com barra fixa no rodapé: instalar ou ocultar em lote, sempre por clique seu, uma por vez na mesma fila. |
+
+### Ghost Toolbox 2.0 — um painel só de instalações
+
+| Função | Como funciona |
+|---|---|
+| **📋 Painel único em tempo real** | Clicar na pílula "instalando" do cabeçalho abre um só painel, **Instalações em tempo real**. Não há mais log fora dele: a seção "Instalações e desinstalações" e o painel separado da categoria sumiram da página, e o mesmo job nunca aparece em dois lugares. |
+| **📊 Uma barra só** | Só a barra geral do painel, em violeta. A pílula do cabeçalho mostra só texto (quantidade + %), sem mini-barra. A lista mostra todos os ativos, sem duplicata (um item por skill), e quem está aguardando mostra a posição na fila — sem % inventada. |
+| **🗂️ Abas dentro do painel** | Todos / Instalando / Na fila / Bloqueadas / Concluídas. A linha da categoria fica compacta dentro do painel, com Cancelar. |
+| **🔓 Autorizar todas que funciona** | Painel e botão usam a mesma regra para contar, listar e autorizar. Bloqueadas aparecem listadas com nome, motivo e botão individual. Se a tela estiver ocupada, autorizar tenta de novo sozinho com aviso visível, e cada botão mostra só o próprio estado — nada fica preso em "Autorizando...". |
 
 ---
 
